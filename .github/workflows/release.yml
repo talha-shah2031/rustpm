@@ -1,12 +1,66 @@
 name: Rust CI and release
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      ci: ${{ steps.diff.outputs.ci }}
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Detect changed files
+        id: diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags origin "${{ github.base_ref }}"
+            base="origin/${{ github.base_ref }}"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            tag_commit=$(git rev-parse "${GITHUB_REF_NAME}^{commit}")
+            base=$(git describe --tags --abbrev=0 "${tag_commit}^" 2>/dev/null || true)
+            if [ -z "$base" ]; then
+              base=$(git rev-list --max-parents=0 "$tag_commit" | tail -n1)
+            fi
+          else
+            base="${{ github.event.before }}"
+          fi
+
+          if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            echo "No usable base commit; treating this as a code change."
+            echo "ci=true" >> "$GITHUB_OUTPUT"
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          code_paths=(src tests examples Cargo.toml Cargo.lock)
+          ci_paths=(src tests examples Cargo.toml Cargo.lock install.sh .github/workflows)
+
+          if git diff --quiet "$base" HEAD -- "${code_paths[@]}"; then
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          fi
+          if git diff --quiet "$base" HEAD -- "${ci_paths[@]}"; then
+            echo "ci=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ci=true" >> "$GITHUB_OUTPUT"
+          fi
+
   test:
+    needs: changes
+    if: needs.changes.outputs.ci == 'true'
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -17,7 +71,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
   musl:
+    needs: changes
+    if: needs.changes.outputs.ci == 'true'
     strategy:
       matrix:
         include:
@@ -71,9 +128,10 @@ jobs:
           name: ${{ env.ASSET }}
           path: ${{ vars.RUSTPM_PROJECT_DIR || '.' }}/dist/*
           if-no-files-found: error
+
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, musl]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.changes.outputs.code == 'true'
+    needs: [changes, test, musl]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
