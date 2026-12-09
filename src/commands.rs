@@ -1,0 +1,1409 @@
+use anyhow::{bail, Context, Result};
+use owo_colors::OwoColorize;
+use regex::Regex;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::analysis::{Runner, ServiceContext, Severity};
+use crate::cli::{
+    BackendChoice, Cli, Command, DaemonArgs, DeleteArgs, DeployArgs, InfoArgs, InitArgs, ListArgs,
+    LogsArgs, NameArgs, RollbackArgs, Shell, TargetArgs,
+};
+use crate::config::{self, HealthConfig, Paths, ServiceConfig};
+use crate::deploy::{self, DeployOptions};
+use crate::error::ExitError;
+use crate::health::{HealthProbe, HttpHealthProbe};
+use crate::logs::{format_timestamp_us, unit_names, Journal, JournalOptions, LogEntry, LogLevel};
+use crate::metrics::cgroup::{self, CgroupSample};
+use crate::metrics::store::{format_bytes, format_uptime, now_ms, HealthSample, MetricStore};
+use crate::systemd::unit::generate_agent_unit;
+use crate::systemd::{
+    create_backend, wait_until_online, wait_until_stopped, SystemdBackend, UnitStatus,
+};
+use crate::ui::table::{color_enabled, json_rows, print_rows, ServiceRow};
+use crate::ui::tui;
+
+pub fn exit_code(error: &anyhow::Error) -> u8 {
+    error
+        .downcast_ref::<ExitError>()
+        .map(|error| error.code)
+        .unwrap_or(1)
+}
+
+pub async fn run(cli: Cli) -> Result<()> {
+    let paths = Paths::from_cli(&cli);
+    let color = color_enabled(cli.no_color);
+    let json = cli.json;
+    let backend_choice = cli.backend;
+    let systemctl = cli.systemctl.clone();
+    let command = cli.command;
+
+    match command {
+        Command::Init(args) => cmd_init(&paths, args, backend_choice, color).await,
+        Command::List(args) => {
+            cmd_list(&paths, args, backend_choice, &systemctl, color, json).await
+        }
+        Command::Start(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "start")?;
+            cmd_lifecycle(
+                &paths,
+                args,
+                Lifecycle::Start,
+                backend_choice,
+                &systemctl,
+                color,
+            )
+            .await
+        }
+        Command::Stop(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "stop")?;
+            cmd_lifecycle(
+                &paths,
+                args,
+                Lifecycle::Stop,
+                backend_choice,
+                &systemctl,
+                color,
+            )
+            .await
+        }
+        Command::Restart(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "restart")?;
+            cmd_lifecycle(
+                &paths,
+                args,
+                Lifecycle::Restart,
+                backend_choice,
+                &systemctl,
+                color,
+            )
+            .await
+        }
+        Command::Reload(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "reload")?;
+            cmd_lifecycle(
+                &paths,
+                args,
+                Lifecycle::Reload,
+                backend_choice,
+                &systemctl,
+                color,
+            )
+            .await
+        }
+        Command::Enable(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "enable")?;
+            cmd_enable(&paths, args, true, backend_choice, &systemctl, color).await
+        }
+        Command::Disable(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "disable")?;
+            cmd_enable(&paths, args, false, backend_choice, &systemctl, color).await
+        }
+        Command::Delete(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "delete")?;
+            cmd_delete(&paths, args, backend_choice, &systemctl, color).await
+        }
+        Command::Logs(args) => cmd_logs(&paths, args, color, json).await,
+        Command::Monit => {
+            if !io::stdout().is_terminal() {
+                bail!(
+                    "`rustpm monit` needs an interactive terminal; use `rustpm list` for scripts"
+                );
+            }
+            let backend = create_backend(backend_choice, &systemctl).await?;
+            let configs = config::load_all(&paths)?;
+            let store = MetricStore::new(&paths.state_dir);
+            tui::run(&paths, backend.as_ref(), configs, store).await
+        }
+        Command::Deploy(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "deploy")?;
+            cmd_deploy(&paths, args, backend_choice, &systemctl, color).await
+        }
+        Command::Rollback(args) => {
+            ensure_privileges(&paths, env_no_sudo(), "rollback")?;
+            cmd_rollback(&paths, args, backend_choice, &systemctl, color).await
+        }
+        Command::Doctor => cmd_doctor(&paths, backend_choice, &systemctl, color, json).await,
+        Command::Info(args) => {
+            cmd_info(&paths, args, backend_choice, &systemctl, color, json).await
+        }
+        Command::Completions(args) => {
+            print_completions(args.shell);
+            Ok(())
+        }
+        Command::Daemon(args) => {
+            if args.install {
+                ensure_privileges(&paths, env_no_sudo(), "daemon --install")?;
+                cmd_daemon_install(&paths, args, backend_choice, &systemctl, color).await
+            } else {
+                cmd_daemon(&paths, args, backend_choice, &systemctl).await
+            }
+        }
+    }
+}
+
+fn env_no_sudo() -> bool {
+    std::env::var_os("RUSTPM_NO_SUDO").is_some()
+}
+
+fn ensure_privileges(paths: &Paths, no_sudo: bool, action: &str) -> Result<()> {
+    if !uses_system_paths(paths) {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if is_root() {
+            return Ok(());
+        }
+        if no_sudo || env_no_sudo() || std::env::var_os("RUSTPM_SUDO_REEXEC").is_some() {
+            bail!(
+                "`rustpm {action}` needs root (or systemd/polkit permission). Run it with `sudo rustpm {action} ...`."
+            );
+        }
+        let exe = std::env::current_exe().context("failed to find the rustpm executable")?;
+        let status = std::process::Command::new("sudo")
+            .arg(exe)
+            .args(std::env::args_os().skip(1))
+            .env("RUSTPM_SUDO_REEXEC", "1")
+            .status()
+            .with_context(|| {
+                format!("failed to run sudo; re-run `sudo rustpm {action} ...` manually")
+            })?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (no_sudo, action);
+        Ok(())
+    }
+}
+
+fn uses_system_paths(paths: &Paths) -> bool {
+    paths.config_dir == Path::new("/etc/rustpm")
+        && paths.unit_dir == Path::new("/etc/systemd/system")
+}
+
+#[cfg(target_os = "linux")]
+fn is_root() -> bool {
+    fs::read_to_string("/proc/self/status").is_ok_and(|status| {
+        status.lines().find_map(|line| {
+            line.strip_prefix("Uid:")
+                .and_then(|uids| uids.split_whitespace().nth(1))
+        }) == Some("0")
+    })
+}
+
+async fn cmd_init(
+    paths: &Paths,
+    args: InitArgs,
+    backend_choice: BackendChoice,
+    color: bool,
+) -> Result<()> {
+    ensure_privileges(paths, args.no_sudo, "init")?;
+    let global = config::load_global(paths)?;
+    let interactive = args.name.is_none() && args.bin.is_none();
+
+    let name = match args.name {
+        Some(name) => name,
+        None => prompt_required("Service name")?,
+    };
+    config::validate_service_name(&name).map_err(|err| ExitError::usage(err.to_string()))?;
+    let bin = match args.bin {
+        Some(bin) => bin,
+        None => PathBuf::from(prompt_required("Absolute binary path")?),
+    };
+    if !bin.is_absolute() {
+        return Err(
+            ExitError::usage(format!("binary path must be absolute: {}", bin.display())).into(),
+        );
+    }
+    let install_dir = args
+        .install_dir
+        .or_else(|| bin.parent().map(Path::to_path_buf))
+        .context("could not derive install_dir from --bin")?;
+    let default_user = global
+        .default_user
+        .clone()
+        .or_else(|| {
+            std::env::var("SUDO_USER")
+                .ok()
+                .or_else(|| std::env::var("USER").ok())
+        })
+        .unwrap_or_else(|| "root".to_string());
+    let user = match args.user {
+        Some(user) => user,
+        None if interactive => {
+            prompt(&format!("Run as user [{default_user}]"))?.unwrap_or(default_user)
+        }
+        None => default_user,
+    };
+    let port = match args.port {
+        Some(port) => port,
+        None if interactive => {
+            let port = prompt("Port [3000]")?;
+            match port {
+                Some(port) => port
+                    .parse()
+                    .map_err(|_| ExitError::usage("port must be between 1 and 65535"))?,
+                None => 3000,
+            }
+        }
+        None => 3000,
+    };
+    let env_file = match args.env_file {
+        Some(file) => Some(file),
+        None if interactive => prompt("Environment file (optional)")?.map(PathBuf::from),
+        None => None,
+    };
+    let health_path = args
+        .health_path
+        .unwrap_or_else(|| global.health_path.clone());
+
+    let service = ServiceConfig {
+        name: name.clone(),
+        bin,
+        install_dir,
+        env_file,
+        user: Some(user),
+        port,
+        health: HealthConfig {
+            path: health_path,
+            timeout_secs: global.health_timeout_secs,
+            ..HealthConfig::default()
+        },
+        limits: config::LimitsConfig {
+            memory_max: args.memory_max,
+            cpu_quota: args.cpu_quota,
+        },
+        deploy: config::DeployConfig::default(),
+    };
+    service
+        .validate()
+        .map_err(|err| ExitError::usage(err.to_string()))?;
+
+    let _lock = lock_registry(paths)?;
+    let unit_path = paths.unit_file(&name);
+    let config_path = paths.service_config(&name);
+    if !args.force && (unit_path.exists() || config_path.exists()) {
+        bail!(
+            "{} already exists; pass --force to overwrite it",
+            if config_path.exists() {
+                config_path.display().to_string()
+            } else {
+                unit_path.display().to_string()
+            }
+        );
+    }
+
+    let backend = create_backend(backend_choice, &paths.systemctl).await?;
+    let hardening = global.hardening && !args.no_hardening;
+    let unit = crate::systemd::unit::generate_unit(&service, &global, hardening);
+    let original_unit = read_existing(&unit_path)?;
+    write_unit_file(&unit_path, &unit)?;
+    let registered = async {
+        backend.daemon_reload().await?;
+        backend.enable(&name).await?;
+        config::save_service(paths, &service)?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = registered {
+        if original_unit.is_none() {
+            let _ = backend.disable(&name).await;
+        }
+        let restore = match original_unit {
+            Some(original) => write_unit_file(&unit_path, &original),
+            None => fs::remove_file(&unit_path).map_err(Into::into),
+        };
+        restore.with_context(|| {
+            format!("registration failed ({error:#}) and restoring the unit failed")
+        })?;
+        backend.daemon_reload().await.with_context(|| {
+            format!("registration failed ({error:#}) and reloading the restored unit failed")
+        })?;
+        return Err(error);
+    }
+
+    if color {
+        println!("{} {}", "created".green().bold(), config_path.display());
+        println!("{} {}", "created".green().bold(), unit_path.display());
+        println!("{} rustpm-{name}.service", "enabled".green().bold());
+    } else {
+        println!("created {}", config_path.display());
+        println!("created {}", unit_path.display());
+        println!("enabled rustpm-{name}.service");
+    }
+
+    if args.start {
+        backend.start(&name).await?;
+        let status = wait_until_online(backend.as_ref(), &name, Duration::from_secs(45)).await?;
+        println!(
+            "started {} (pid {})",
+            name,
+            status
+                .main_pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        );
+    } else {
+        println!("next: sudo rustpm start {name}   (or: rustpm list)");
+    }
+    Ok(())
+}
+
+fn prompt_required(label: &str) -> Result<String> {
+    prompt(label)?.ok_or_else(|| ExitError::usage(format!("{label} is required")).into())
+}
+
+fn prompt(label: &str) -> Result<Option<String>> {
+    if !io::stdin().is_terminal() {
+        return Err(
+            ExitError::usage(format!("{label} is required in non-interactive mode")).into(),
+        );
+    }
+    print!("{label}: ");
+    io::stdout().flush()?;
+    let mut value = String::new();
+    io::stdin().read_line(&mut value)?;
+    let value = value.trim();
+    Ok((!value.is_empty()).then(|| value.to_owned()))
+}
+
+fn write_unit_file(path: &Path, contents: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o644);
+    }
+    let mut file = options.open(&tmp)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    fs::rename(&tmp, path).with_context(|| format!("failed to install {}", path.display()))?;
+    Ok(())
+}
+
+fn read_existing(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+fn lock_registry(paths: &Paths) -> Result<fs::File> {
+    fs::create_dir_all(&paths.config_dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(paths.config_dir.join(".registry.lock"))?;
+    lock.try_lock()
+        .context("could not lock the rustpm service registry")?;
+    Ok(lock)
+}
+
+async fn cmd_list(
+    paths: &Paths,
+    args: ListArgs,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+    json: bool,
+) -> Result<()> {
+    let configs = config::load_all(paths)?;
+    if configs.is_empty() {
+        if json {
+            println!("[]");
+        } else {
+            print_rows(&[], color);
+        }
+        return Ok(());
+    }
+    let backend = create_backend(backend_choice, systemctl).await?;
+
+    let mut statuses = Vec::with_capacity(configs.len());
+    for config in &configs {
+        statuses.push(
+            backend
+                .status(&config.name)
+                .await
+                .with_context(|| format!("failed to read status for {}", config.name))?,
+        );
+    }
+    let first: Vec<Option<CgroupSample>> = statuses.iter().map(cgroup::read_sample).collect();
+    let mut rows = Vec::with_capacity(configs.len());
+
+    if args.no_cpu || first.iter().all(Option::is_none) {
+        for (config, status) in configs.iter().zip(statuses.iter()) {
+            let sample = first[rows.len()].as_ref();
+            rows.push(ServiceRow {
+                name: config.name.clone(),
+                status: status.clone(),
+                cpu_percent: None,
+                memory_bytes: sample.map(|sample| sample.memory_bytes).unwrap_or(0),
+                health: None,
+                port: config.port,
+                bin: config.bin.clone(),
+            });
+        }
+    } else {
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let elapsed = started.elapsed();
+        for (index, (config, status)) in configs.iter().zip(statuses.iter()).enumerate() {
+            let second = cgroup::read_sample(status);
+            let cpu_percent = match (first[index].as_ref(), second.as_ref()) {
+                (Some(a), Some(b)) => Some(cgroup::cpu_percent(
+                    b.cpu_usage_usec.saturating_sub(a.cpu_usage_usec),
+                    elapsed,
+                )),
+                _ => None,
+            };
+            let memory_bytes = second
+                .as_ref()
+                .or(first[index].as_ref())
+                .map(|sample| sample.memory_bytes)
+                .unwrap_or(0);
+            rows.push(ServiceRow {
+                name: config.name.clone(),
+                status: status.clone(),
+                cpu_percent,
+                memory_bytes,
+                health: None,
+                port: config.port,
+                bin: config.bin.clone(),
+            });
+        }
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&json_rows(&rows))?);
+    } else {
+        print_rows(&rows, color);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Lifecycle {
+    Start,
+    Stop,
+    Restart,
+    Reload,
+}
+
+async fn cmd_lifecycle(
+    paths: &Paths,
+    args: TargetArgs,
+    action: Lifecycle,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+) -> Result<()> {
+    let configs = config::resolve_selector(paths, &args.target)?;
+    let backend = create_backend(backend_choice, systemctl).await?;
+    let mut failures = Vec::new();
+
+    for config in configs {
+        let result = match action {
+            Lifecycle::Start => match backend.start(&config.name).await {
+                Ok(()) => {
+                    wait_until_online(backend.as_ref(), &config.name, Duration::from_secs(45))
+                        .await
+                        .map(|status| {
+                            format!(
+                                "started (pid {})",
+                                status
+                                    .main_pid
+                                    .map(|pid| pid.to_string())
+                                    .unwrap_or_else(|| "-".to_string())
+                            )
+                        })
+                }
+                Err(err) => Err(err),
+            },
+            Lifecycle::Stop => match backend.stop(&config.name).await {
+                Ok(()) => {
+                    wait_until_stopped(backend.as_ref(), &config.name, Duration::from_secs(35))
+                        .await
+                        .map(|_| "stopped".to_string())
+                }
+                Err(err) => Err(err),
+            },
+            Lifecycle::Restart => match backend.restart(&config.name).await {
+                Ok(()) => {
+                    wait_until_online(backend.as_ref(), &config.name, Duration::from_secs(45))
+                        .await
+                        .map(|status| {
+                            format!(
+                                "online (pid {})",
+                                status
+                                    .main_pid
+                                    .map(|pid| pid.to_string())
+                                    .unwrap_or_else(|| "-".to_string())
+                            )
+                        })
+                }
+                Err(err) => Err(err),
+            },
+            Lifecycle::Reload => backend
+                .reload(&config.name)
+                .await
+                .map(|_| "reload signal sent".to_string()),
+        };
+        match result {
+            Ok(message) => {
+                if color {
+                    println!("{} {}: {message}", "ok".green().bold(), config.name);
+                } else {
+                    println!("ok {}: {message}", config.name);
+                }
+            }
+            Err(err) => {
+                if color {
+                    println!("{} {}: {err:#}", "error".red().bold(), config.name);
+                } else {
+                    println!("error {}: {err:#}", config.name);
+                }
+                failures.push(config.name);
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!("operation failed for: {}", failures.join(", "))
+    }
+}
+
+async fn cmd_enable(
+    paths: &Paths,
+    args: NameArgs,
+    enable: bool,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+) -> Result<()> {
+    let config = config::resolve_one(paths, &args.name)?;
+    let backend = create_backend(backend_choice, systemctl).await?;
+    if enable {
+        backend.enable(&config.name).await?;
+    } else {
+        backend.disable(&config.name).await?;
+    }
+    let verb = if enable { "enabled" } else { "disabled" };
+    if color {
+        println!("{} {} at boot", verb.green().bold(), config.name);
+    } else {
+        println!("{verb} {} at boot", config.name);
+    }
+    Ok(())
+}
+
+async fn cmd_delete(
+    paths: &Paths,
+    args: DeleteArgs,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+) -> Result<()> {
+    let config = config::resolve_one(paths, &args.name)?;
+    if !args.yes {
+        print!(
+            "Delete {} and remove {}? [y/N] ",
+            config.name,
+            paths.unit_file(&config.name).display()
+        );
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        let answer = answer.trim().to_ascii_lowercase();
+        if answer != "y" && answer != "yes" {
+            bail!("aborted");
+        }
+    }
+
+    let _lock = lock_registry(paths)?;
+    config::load_service(paths, &config.name)?;
+    let backend = create_backend(backend_choice, systemctl).await?;
+    let unit = paths.unit_file(&config.name);
+    if unit.exists() || backend.status(&config.name).await?.load_state != "not-found" {
+        backend.stop(&config.name).await?;
+        wait_until_stopped(backend.as_ref(), &config.name, Duration::from_secs(35)).await?;
+        backend.disable(&config.name).await?;
+    }
+    if unit.exists() {
+        fs::remove_file(&unit).with_context(|| format!("failed to remove {}", unit.display()))?;
+    }
+    backend.daemon_reload().await?;
+    let metadata = paths.service_config(&config.name);
+    if metadata.exists() {
+        fs::remove_file(&metadata)
+            .with_context(|| format!("failed to remove {}", metadata.display()))?;
+    }
+
+    if color {
+        println!(
+            "{} {} (unit, metadata, and boot link removed)",
+            "deleted".red().bold(),
+            config.name
+        );
+    } else {
+        println!(
+            "deleted {} (unit, metadata, and boot link removed)",
+            config.name
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_logs(paths: &Paths, args: LogsArgs, color: bool, json: bool) -> Result<()> {
+    let configs = config::resolve_selector(paths, &args.name)?;
+    let names: Vec<String> = configs.into_iter().map(|config| config.name).collect();
+    let units = unit_names(&names);
+    let all = args.name == "all";
+    let regex = match args.grep.as_deref() {
+        Some(pattern) => Some(
+            Regex::new(pattern)
+                .map_err(|err| ExitError::usage(format!("invalid --grep regex: {err}")))?,
+        ),
+        None => None,
+    };
+    let options = JournalOptions {
+        lines: args.lines,
+        since: args.since.clone(),
+        err_only: args.err,
+        follow: !args.no_follow,
+    };
+    let journal = Journal::new();
+
+    let mut print_entry = |entry: LogEntry| {
+        if args.err && entry.priority > 3 {
+            return;
+        }
+        if let Some(regex) = &regex {
+            if !regex.is_match(&entry.message) {
+                return;
+            }
+        }
+        if json {
+            if let Ok(line) = serde_json::to_string(&entry) {
+                println!("{line}");
+            }
+        } else {
+            println!("{}", format_log_entry(&entry, all, color));
+        }
+    };
+
+    if options.follow {
+        journal.follow(&units, &options, &mut print_entry).await
+    } else {
+        let entries = journal.fetch(&units, &options).await?;
+        for entry in entries {
+            print_entry(entry);
+        }
+        Ok(())
+    }
+}
+
+fn format_log_entry(entry: &LogEntry, show_service: bool, color: bool) -> String {
+    let timestamp = format_timestamp_us(entry.timestamp_us);
+    let level = entry.level.label();
+    let message = crate::logs::parse::strip_ansi(&entry.message);
+    if !color {
+        if show_service {
+            let service = entry.source_service().unwrap_or("-");
+            return format!("{timestamp} {service:<10} {level:<5} {message}");
+        }
+        return format!("{timestamp} {level:<5} {message}");
+    }
+    let timestamp = timestamp.bright_black().to_string();
+    let level = match entry.level {
+        LogLevel::Error => level.red().bold().to_string(),
+        LogLevel::Warn => level.yellow().bold().to_string(),
+        LogLevel::Info => level.green().to_string(),
+        LogLevel::Debug => level.blue().to_string(),
+        LogLevel::Trace => level.bright_black().to_string(),
+    };
+    if show_service {
+        let service = entry.source_service().unwrap_or("-");
+        format!(
+            "{timestamp} {} {level:<5} {message}",
+            format!("{service:<10}").cyan()
+        )
+    } else {
+        format!("{timestamp} {level:<5} {message}")
+    }
+}
+
+async fn cmd_deploy(
+    paths: &Paths,
+    args: DeployArgs,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+) -> Result<()> {
+    let config = config::resolve_one(paths, &args.name)?;
+    let backend = create_backend(backend_choice, systemctl).await?;
+    let probe = HttpHealthProbe::new()?;
+    let before = backend.status(&config.name).await?;
+    if color {
+        println!(
+            "{} {} from {}",
+            "deploying".cyan().bold(),
+            config.name,
+            args.bin.display()
+        );
+    } else {
+        println!("deploying {} from {}", config.name, args.bin.display());
+    }
+    if let Some(pid) = before.main_pid {
+        println!("  current pid: {pid}");
+    }
+
+    let options = DeployOptions {
+        source_bin: args.bin,
+        verify: args.verify,
+        health_timeout: args.health_timeout,
+    };
+    let report = deploy::deploy(backend.as_ref(), &probe, &config, &options).await?;
+
+    if color {
+        println!("{} deployed {}", "ok".green().bold(), config.name);
+    } else {
+        println!("ok deployed {}", config.name);
+    }
+    println!(
+        "  pid: {} -> {}",
+        report
+            .old_pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        report
+            .new_pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+    println!("  health: {}", report.health.describe());
+    println!("  took: {:.2}s", report.elapsed.as_secs_f64());
+    println!("  previous: {}", report.previous_bin.display());
+    Ok(())
+}
+
+async fn cmd_rollback(
+    paths: &Paths,
+    args: RollbackArgs,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+) -> Result<()> {
+    let config = config::resolve_one(paths, &args.name)?;
+    let backend = create_backend(backend_choice, systemctl).await?;
+    let probe = HttpHealthProbe::new()?;
+    let report = deploy::rollback(backend.as_ref(), &probe, &config, !args.no_health).await?;
+    if color {
+        println!("{} rolled back {}", "ok".green().bold(), config.name);
+    } else {
+        println!("ok rolled back {}", config.name);
+    }
+    println!(
+        "  pid: {} -> {}",
+        report
+            .old_pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+        report
+            .new_pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+    if !args.no_health {
+        println!("  health: {}", report.health.describe());
+    }
+    Ok(())
+}
+
+async fn cmd_doctor(
+    paths: &Paths,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+    global_json: bool,
+) -> Result<()> {
+    let configs = config::load_all(paths)?;
+    if configs.is_empty() {
+        if global_json {
+            println!("[]");
+        } else {
+            println!("No managed services. Create one with `sudo rustpm init ...`.");
+        }
+        return Ok(());
+    }
+    let backend = create_backend(backend_choice, systemctl).await?;
+    let journal = Journal::new();
+    let probe = HttpHealthProbe::new()?;
+    let store = MetricStore::new(&paths.state_dir);
+    let runner = Runner::default();
+
+    let mut reports = Vec::new();
+    for config in &configs {
+        let status = backend.status(&config.name).await?;
+        let cgroup = cgroup::read_sample(&status);
+        let samples = store.load_samples(&config.name, Duration::from_secs(1800));
+        let health_samples = store.load_health(&config.name, Duration::from_secs(900));
+        let options = JournalOptions {
+            lines: 10_000,
+            since: Some("15 min ago".to_string()),
+            err_only: false,
+            follow: false,
+        };
+        let mut findings = Vec::new();
+        let logs = match journal
+            .fetch(&unit_names(std::slice::from_ref(&config.name)), &options)
+            .await
+        {
+            Ok(logs) => logs,
+            Err(err) => {
+                findings.push(crate::analysis::Finding::new(
+                    Severity::Warn,
+                    format!("journal checks unavailable: {err:#}"),
+                    "run doctor with sudo or verify membership in systemd-journal",
+                ));
+                Vec::new()
+            }
+        };
+        let health_config = HealthConfig {
+            timeout_secs: config.health.timeout_secs.min(5),
+            ..config.health.clone()
+        };
+        let health = if status.main_pid.is_some() {
+            Some(probe.check(&health_config, config.port).await)
+        } else {
+            None
+        };
+        let unit_path = paths.unit_file(&config.name);
+        let unit_contents = fs::read_to_string(&unit_path).ok();
+        let fd_count = status.main_pid.and_then(cgroup::fd_count);
+        let limit_no_file = status.limit_no_file;
+        let disk_used_percent = service_disk_usage(config);
+        let ctx = ServiceContext {
+            config: config.clone(),
+            status,
+            cgroup,
+            samples,
+            health_samples,
+            health,
+            logs,
+            fd_count,
+            limit_no_file,
+            unit_path,
+            unit_contents,
+            disk_used_percent,
+        };
+        findings.extend(
+            runner
+                .run(&ctx)
+                .into_iter()
+                .flat_map(|(_, findings)| findings),
+        );
+        reports.push(crate::analysis::ServiceReport {
+            service: config.name.clone(),
+            findings,
+        });
+    }
+
+    if global_json {
+        println!("{}", serde_json::to_string_pretty(&reports)?);
+        return Ok(());
+    }
+
+    let mut counts = [0usize; 3];
+    for report in &reports {
+        if color {
+            println!("{}", report.service.cyan().bold());
+        } else {
+            println!("{}", report.service);
+        }
+        if report.findings.is_empty() {
+            if color {
+                println!("  {} no findings", "ok".green());
+            } else {
+                println!("  ok no findings");
+            }
+            continue;
+        }
+        for finding in &report.findings {
+            counts[match finding.severity {
+                Severity::Info => 0,
+                Severity::Warn => 1,
+                Severity::Critical => 2,
+            }] += 1;
+            let label = format!("[{}]", finding.severity.label().to_uppercase());
+            let label = if color {
+                match finding.severity {
+                    Severity::Info => label.blue().to_string(),
+                    Severity::Warn => label.yellow().bold().to_string(),
+                    Severity::Critical => label.red().bold().to_string(),
+                }
+            } else {
+                label
+            };
+            println!("  {label} {}", finding.message);
+            println!("          fix: {}", finding.fix);
+        }
+    }
+    println!(
+        "summary: {} critical, {} warnings, {} info",
+        counts[2], counts[1], counts[0]
+    );
+    Ok(())
+}
+
+async fn cmd_info(
+    paths: &Paths,
+    args: InfoArgs,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+    json: bool,
+) -> Result<()> {
+    let config = config::resolve_one(paths, &args.name)?;
+    let backend = create_backend(backend_choice, systemctl).await?;
+    let status = backend.status(&config.name).await?;
+    let cgroup = cgroup::read_sample(&status);
+    let store = MetricStore::new(&paths.state_dir);
+    let samples = store.load_samples(&config.name, Duration::from_secs(3600));
+    let (environment, live_environment) =
+        effective_environment(backend.as_ref(), &config, &status).await?;
+    let unit_path = paths.unit_file(&config.name);
+    let probe = HttpHealthProbe::new()?;
+    let health_config = HealthConfig {
+        timeout_secs: config.health.timeout_secs.min(3),
+        ..config.health.clone()
+    };
+    let health = probe.check(&health_config, config.port).await;
+
+    if json {
+        let value = serde_json::json!({
+            "name": config.name,
+            "status": status.state().label(),
+            "pid": status.main_pid,
+            "uptime_secs": status.uptime_secs(),
+            "restarts": status.n_restarts,
+            "unit": unit_path,
+            "bin": config.bin,
+            "install_dir": config.install_dir(),
+            "port": config.port,
+            "health": {
+                "url": config.health_url(),
+                "ok": health.ok,
+                "status": health.status,
+                "latency_ms": health.latency_ms,
+                "error": health.error,
+            },
+            "limits": config.limits,
+            "environment": environment,
+            "environment_source": if live_environment { "process" } else { "unit directives" },
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+
+    let title = if color {
+        config.name.cyan().bold().to_string()
+    } else {
+        config.name.clone()
+    };
+    println!("{title}");
+    let line = |key: &str, value: String| {
+        println!("  {key:>13}: {value}");
+    };
+    line("status", status.state().label().to_string());
+    line(
+        "pid",
+        status
+            .main_pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".to_string()),
+    );
+    line("uptime", format_uptime(status.uptime_secs()));
+    line("restarts", status.n_restarts.to_string());
+    line("unit", unit_path.display().to_string());
+    line("binary", config.bin.display().to_string());
+    line("install dir", config.install_dir().display().to_string());
+    line("port", config.port.to_string());
+    line("health url", config.health_url());
+    line(
+        "health",
+        if health.ok {
+            format!("ok ({} ms)", health.latency_ms)
+        } else {
+            health.describe()
+        },
+    );
+    line("last exit", format_last_exit(&status));
+    if let Some(limits) = config.limits.memory_max.as_ref() {
+        line("memory max", limits.clone());
+    }
+    if let Some(cpu) = config.limits.cpu_quota.as_ref() {
+        line("cpu quota", cpu.clone());
+    }
+    if let Some(sample) = cgroup {
+        line(
+            "memory",
+            format!(
+                "{} ({})",
+                format_bytes(sample.memory_bytes),
+                sample
+                    .memory_max
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "unlimited".to_string())
+            ),
+        );
+        line("oom kills", sample.oom_kills.to_string());
+    }
+    if let Some(sample) = samples.last() {
+        line("recent cpu", format!("{:.1}%", sample.cpu_percent));
+    }
+    println!(
+        "  environment ({}):",
+        if live_environment {
+            "process"
+        } else {
+            "unit directives; live environment unavailable"
+        }
+    );
+    if environment.is_empty() {
+        println!("    (none)");
+    } else {
+        for (key, value) in environment {
+            println!("    {}={}", key.escape_debug(), value.escape_debug());
+        }
+    }
+    Ok(())
+}
+
+fn format_last_exit(status: &UnitStatus) -> String {
+    let code = status.exec_main_status.unwrap_or(0);
+    let result = status.result.as_deref().unwrap_or("-");
+    format!("{code} ({result})")
+}
+
+fn mask_environment(entries: BTreeMap<String, String>) -> BTreeMap<String, String> {
+    entries
+        .into_iter()
+        .map(|(key, value)| {
+            let upper = key.to_ascii_uppercase();
+            let sensitive = ["KEY", "SECRET", "TOKEN", "PASSWORD"]
+                .iter()
+                .any(|needle| upper.contains(needle));
+            (
+                key,
+                if sensitive {
+                    "********".to_string()
+                } else {
+                    value
+                },
+            )
+        })
+        .collect()
+}
+
+async fn effective_environment(
+    backend: &dyn SystemdBackend,
+    config: &ServiceConfig,
+    status: &UnitStatus,
+) -> Result<(BTreeMap<String, String>, bool)> {
+    if let Some(pid) = status.main_pid {
+        if let Ok(contents) = fs::read(format!("/proc/{pid}/environ")) {
+            let confirmed = backend.status(&config.name).await?;
+            if confirmed.main_pid == Some(pid)
+                && confirmed.active_enter_monotonic_us == status.active_enter_monotonic_us
+            {
+                let text = String::from_utf8_lossy(&contents);
+                let entries = text
+                    .split('\0')
+                    .filter_map(|entry| entry.split_once('='))
+                    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                    .collect();
+                return Ok((mask_environment(entries), true));
+            }
+        }
+    }
+    let entries = backend
+        .environment(&config.name)
+        .await?
+        .into_iter()
+        .collect();
+    Ok((mask_environment(entries), false))
+}
+
+pub(crate) fn service_disk_usage(config: &ServiceConfig) -> Option<f64> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    [
+        config.install_dir().as_path(),
+        Path::new("/var/log/journal"),
+        Path::new("/run/log/journal"),
+    ]
+    .into_iter()
+    .filter(|path| path.exists())
+    .filter_map(|path| disk_usage_percent(path, &disks))
+    .reduce(f64::max)
+}
+
+fn disk_usage_percent(path: &Path, disks: &sysinfo::Disks) -> Option<f64> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut best: Option<(usize, f64)> = None;
+    for disk in disks.list() {
+        let mount = disk.mount_point();
+        if canonical.starts_with(mount) {
+            let length = mount.as_os_str().len();
+            if best
+                .map(|(best_length, _)| length > best_length)
+                .unwrap_or(true)
+            {
+                let total = disk.total_space();
+                if total > 0 {
+                    let used =
+                        total.saturating_sub(disk.available_space()) as f64 / total as f64 * 100.0;
+                    best = Some((length, used));
+                }
+            }
+        }
+    }
+    best.map(|(_, used)| used)
+}
+
+async fn cmd_daemon(
+    paths: &Paths,
+    args: DaemonArgs,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+) -> Result<()> {
+    let backend = create_backend(backend_choice, systemctl).await?;
+    let probe = HttpHealthProbe::new()?;
+    let store = MetricStore::new(&paths.state_dir);
+    let mut tracker = cgroup::CpuTracker::default();
+    let interval = Duration::from_secs(
+        args.interval
+            .unwrap_or(config::load_global(paths)?.sample_interval_secs),
+    );
+    let mut last_prune = None;
+    println!(
+        "rustpm agent started: sampling every {}s into {}",
+        interval.as_secs(),
+        store.metrics_dir().display()
+    );
+
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut probes = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = ticks.tick() => {},
+            _ = tokio::signal::ctrl_c() => break,
+        }
+        if last_prune != Some(now_ms() / 86_400_000) {
+            store.prune().context("failed to prune old metrics")?;
+            last_prune = Some(now_ms() / 86_400_000);
+        }
+        let configs = config::load_all(paths)?;
+        let now = Instant::now();
+        for config in configs {
+            let status = match backend.status(&config.name).await {
+                Ok(status) => status,
+                Err(err) => {
+                    eprintln!("rustpm agent: {}: {err:#}", config.name);
+                    continue;
+                }
+            };
+            let sample = cgroup::read_sample(&status);
+            if let Some(sample) = &sample {
+                let cpu = tracker.observe(&config.name, sample, now);
+                store
+                    .append_sample(
+                        &config.name,
+                        &crate::metrics::Sample {
+                            ts_ms: now_ms(),
+                            cpu_percent: cpu.unwrap_or(0.0),
+                            memory_bytes: sample.memory_bytes,
+                        },
+                    )
+                    .context("failed to persist metrics")?;
+            }
+            if status.main_pid.is_none() {
+                continue;
+            }
+            let probe = probe.clone();
+            probes.spawn(async move {
+                let health_config = HealthConfig {
+                    timeout_secs: config.health.timeout_secs.min(interval.as_secs()),
+                    ..config.health
+                };
+                (config.name, probe.check(&health_config, config.port).await)
+            });
+        }
+        while let Some(result) = probes.join_next().await {
+            let (name, health) = result?;
+            store
+                .append_health(
+                    &name,
+                    &HealthSample {
+                        ts_ms: now_ms(),
+                        latency_ms: health.latency_ms,
+                        ok: health.ok,
+                        status: health.status,
+                    },
+                )
+                .context("failed to persist health metrics")?;
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_daemon_install(
+    paths: &Paths,
+    args: DaemonArgs,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to find the rustpm executable")?;
+    let interval = args
+        .interval
+        .unwrap_or(config::load_global(paths)?.sample_interval_secs);
+    let unit = generate_agent_unit(&exe, &paths.state_dir, interval);
+    let unit_path = paths.unit_file("agent");
+    write_unit_file(&unit_path, &unit)?;
+    let backend = create_backend(backend_choice, systemctl).await?;
+    backend.daemon_reload().await?;
+    backend.enable("agent").await?;
+    let status = backend.status("agent").await?;
+    if status.state() == crate::systemd::ServiceState::Online {
+        backend.restart("agent").await?;
+    } else {
+        backend.start("agent").await?;
+    }
+    wait_until_online(backend.as_ref(), "agent", Duration::from_secs(20)).await?;
+    if color {
+        println!(
+            "{} rustpm-agent.service ({})",
+            "installed".green().bold(),
+            unit_path.display()
+        );
+    } else {
+        println!("installed rustpm-agent.service ({})", unit_path.display());
+    }
+    Ok(())
+}
+
+fn print_completions(shell: Shell) {
+    match shell {
+        Shell::Bash => print!("{}", BASH_COMPLETIONS),
+        Shell::Zsh => print!("{}", ZSH_COMPLETIONS),
+        Shell::Fish => print!("{}", FISH_COMPLETIONS),
+    }
+}
+
+const BASH_COMPLETIONS: &str = r#"# bash completion for rustpm
+_rustpm() {
+    local cur prev commands
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    commands="init list ls status start stop restart reload enable disable delete logs monit deploy rollback doctor info completions daemon"
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
+        return 0
+    fi
+    case "$prev" in
+        logs|start|stop|restart|reload)
+            COMPREPLY=( $(compgen -W "all" -- "$cur") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+            ;;
+    esac
+    return 0
+}
+complete -F _rustpm rustpm
+"#;
+
+const ZSH_COMPLETIONS: &str = r#"#compdef rustpm
+_rustpm() {
+  local -a commands
+  commands=(
+    'init:Create and optionally start a managed service'
+    'list:Show managed services (aliases: ls, status)'
+    'start:Start a service'
+    'stop:Stop a service'
+    'restart:Restart a service'
+    'reload:Reload a service'
+    'enable:Enable a service at boot'
+    'disable:Disable a service at boot'
+    'delete:Remove a service'
+    'logs:Follow or print journal logs'
+    'monit:Open the live dashboard'
+    'deploy:Deploy a new binary with health checks'
+    'rollback:Restore the previous binary'
+    'doctor:Run operational checks'
+    'info:Show service details'
+    'completions:Generate shell completions'
+    'daemon:Run the metrics agent'
+  )
+  _arguments -C \
+    '1:command:->command' \
+    '*::arg:->args'
+  case "$state" in
+    command) _describe 'command' commands ;;
+    args)
+      case "$words[1]" in
+        completions) _values 'shell' bash zsh fish ;;
+        logs|start|stop|restart|reload) _values 'service' all ;;
+      esac
+      ;;
+  esac
+}
+_rustpm "$@"
+"#;
+
+const FISH_COMPLETIONS: &str = r#"# fish completion for rustpm
+complete -c rustpm -f
+complete -c rustpm -n '__fish_use_subcommand' -a init -d 'Create a managed service'
+complete -c rustpm -n '__fish_use_subcommand' -a list -d 'List services'
+complete -c rustpm -n '__fish_use_subcommand' -a ls -d 'List services'
+complete -c rustpm -n '__fish_use_subcommand' -a status -d 'List services'
+complete -c rustpm -n '__fish_use_subcommand' -a start -d 'Start a service'
+complete -c rustpm -n '__fish_use_subcommand' -a stop -d 'Stop a service'
+complete -c rustpm -n '__fish_use_subcommand' -a restart -d 'Restart a service'
+complete -c rustpm -n '__fish_use_subcommand' -a reload -d 'Reload a service'
+complete -c rustpm -n '__fish_use_subcommand' -a enable -d 'Enable at boot'
+complete -c rustpm -n '__fish_use_subcommand' -a disable -d 'Disable at boot'
+complete -c rustpm -n '__fish_use_subcommand' -a delete -d 'Delete a service'
+complete -c rustpm -n '__fish_use_subcommand' -a logs -d 'Show logs'
+complete -c rustpm -n '__fish_use_subcommand' -a monit -d 'Open dashboard'
+complete -c rustpm -n '__fish_use_subcommand' -a deploy -d 'Deploy a binary'
+complete -c rustpm -n '__fish_use_subcommand' -a rollback -d 'Roll back a binary'
+complete -c rustpm -n '__fish_use_subcommand' -a doctor -d 'Run checks'
+complete -c rustpm -n '__fish_use_subcommand' -a info -d 'Show details'
+complete -c rustpm -n '__fish_use_subcommand' -a completions -d 'Shell completions'
+complete -c rustpm -n '__fish_use_subcommand' -a daemon -d 'Run metrics agent'
+complete -c rustpm -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
+"#;

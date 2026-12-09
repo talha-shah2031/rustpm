@@ -1,0 +1,102 @@
+name: Rust CI and release
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ${{ vars.RUSTPM_PROJECT_DIR || '.' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+  musl:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: ${{ vars.RUSTPM_PROJECT_DIR || '.' }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      ASSET: rustpm-${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add "$TARGET"
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: |
+          export "CC_${TARGET//-/_}=musl-gcc"
+          case "$TARGET" in
+            x86_64-*) export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc ;;
+            aarch64-*) export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc ;;
+          esac
+          cargo build --locked --release --target "$TARGET"
+          mkdir dist
+          install -m 755 "target/$TARGET/release/rustpm" "dist/$ASSET"
+          if readelf -l "dist/$ASSET" | grep INTERP; then exit 1; fi
+          if readelf -d "dist/$ASSET" | grep NEEDED; then exit 1; fi
+          "dist/$ASSET" --version
+          (cd dist && sha256sum "$ASSET" > "$ASSET.sha256")
+      - name: Smoke test on systemd
+        run: |
+          cli="$PWD/dist/$ASSET"
+          app=$(mktemp)
+          trap 'sudo "$cli" --backend shell delete ci-smoke --yes || true; rm -f "$app"' EXIT
+          cat > "$app" <<'SH'
+          #!/bin/sh
+          echo 'INFO rustpm systemd smoke test'
+          exec sleep infinity
+          SH
+          chmod 755 "$app"
+          sudo "$cli" --backend dbus init --name ci-smoke --user "$(id -un)" --bin "$app" --start --no-hardening
+          "$cli" --backend dbus list --json | jq -e 'any(.[]; .name == "ci-smoke" and .status == "online" and .pid > 0)'
+          sudo "$cli" --backend dbus restart ci-smoke
+          sudo "$cli" logs ci-smoke --no-follow | grep 'rustpm systemd smoke test'
+          sudo "$cli" --backend shell stop ci-smoke
+          "$cli" --backend shell list --no-cpu --json | jq -e 'any(.[]; .name == "ci-smoke" and .status == "stopped")'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ vars.RUSTPM_PROJECT_DIR || '.' }}/dist/*
+          if-no-files-found: error
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, musl]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check that the tag is on main
+        id: release_ref
+        run: |
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          if git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "on_main=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping release: $GITHUB_REF_NAME is not on main."
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.release_ref.outputs.on_main == 'true'
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* "$PROJECT_DIR/install.sh" --generate-notes
+        if: steps.release_ref.outputs.on_main == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROJECT_DIR: ${{ vars.RUSTPM_PROJECT_DIR || '.' }}

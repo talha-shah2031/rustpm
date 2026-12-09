@@ -1,0 +1,274 @@
+use anyhow::Result;
+use rustpm::config::{DeployConfig, HealthConfig, LimitsConfig, ServiceConfig};
+use rustpm::deploy::{self, DeployOptions};
+use rustpm::error::ExitError;
+use rustpm::health::{BoxFuture, HealthProbe, HealthResult};
+use rustpm::systemd::{BoxFuture as SystemdFuture, SystemdBackend, UnitStatus};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+struct MockBackend {
+    state: Arc<Mutex<MockState>>,
+}
+
+struct MockState {
+    pid: u32,
+    restarts: u32,
+    active: bool,
+}
+
+impl MockBackend {
+    fn new(pid: u32) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(MockState {
+                pid,
+                restarts: 0,
+                active: true,
+            })),
+        }
+    }
+
+    fn restarts(&self) -> u32 {
+        self.state.lock().unwrap().restarts
+    }
+}
+
+impl SystemdBackend for MockBackend {
+    fn status<'a>(&'a self, name: &'a str) -> SystemdFuture<'a, Result<UnitStatus>> {
+        Box::pin(async move {
+            let state = self.state.lock().unwrap();
+            Ok(UnitStatus {
+                name: name.to_string(),
+                unit: format!("rustpm-{name}.service"),
+                load_state: "loaded".to_string(),
+                active_state: if state.active { "active" } else { "inactive" }.to_string(),
+                sub_state: if state.active { "running" } else { "dead" }.to_string(),
+                main_pid: state.active.then_some(state.pid),
+                n_restarts: state.restarts,
+                ..UnitStatus::default()
+            })
+        })
+    }
+
+    fn start<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.state.lock().unwrap().active = true;
+            Ok(())
+        })
+    }
+
+    fn stop<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.state.lock().unwrap().active = false;
+            Ok(())
+        })
+    }
+
+    fn restart<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            state.restarts += 1;
+            state.pid += 1;
+            state.active = true;
+            Ok(())
+        })
+    }
+
+    fn reload<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn enable<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn disable<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn daemon_reload<'a>(&'a self) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn environment<'a>(
+        &'a self,
+        _name: &'a str,
+    ) -> SystemdFuture<'a, Result<Vec<(String, String)>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[derive(Clone)]
+struct Probe {
+    fail_until_rollback: Option<MockBackend>,
+}
+
+impl Probe {
+    fn healthy() -> Self {
+        Self {
+            fail_until_rollback: None,
+        }
+    }
+
+    fn unhealthy(backend: &MockBackend) -> Self {
+        Self {
+            fail_until_rollback: Some(backend.clone()),
+        }
+    }
+}
+
+impl HealthProbe for Probe {
+    fn check<'a>(&'a self, _config: &'a HealthConfig, _port: u16) -> BoxFuture<'a, HealthResult> {
+        Box::pin(async move {
+            if self
+                .fail_until_rollback
+                .as_ref()
+                .is_some_and(|backend| backend.restarts() < 2)
+            {
+                HealthResult {
+                    ok: false,
+                    status: Some(503),
+                    latency_ms: 3,
+                    error: None,
+                }
+            } else {
+                HealthResult {
+                    ok: true,
+                    status: Some(200),
+                    latency_ms: 4,
+                    error: None,
+                }
+            }
+        })
+    }
+}
+
+fn temp_root(tag: &str) -> PathBuf {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "rustpm-integration-{tag}-{}-{unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn config(root: &Path) -> ServiceConfig {
+    let install = root.join("opt/myapp");
+    fs::create_dir_all(&install).unwrap();
+    ServiceConfig {
+        name: "myapp".to_string(),
+        bin: install.join("myapp"),
+        install_dir: install,
+        env_file: None,
+        user: None,
+        port: 3999,
+        health: HealthConfig {
+            timeout_secs: 1,
+            interval_ms: 10,
+            ..HealthConfig::default()
+        },
+        limits: LimitsConfig::default(),
+        deploy: DeployConfig::default(),
+    }
+}
+
+fn write_executable(path: &Path, contents: &[u8]) {
+    fs::write(path, contents).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn deploy_replaces_binary_and_reports_pid_change() {
+    let root = temp_root("success");
+    let config = config(&root);
+    write_executable(&config.bin, b"old");
+    let source = root.join("new-build");
+    write_executable(&source, b"new");
+    let backend = MockBackend::new(100);
+
+    let report = deploy::deploy(
+        &backend,
+        &Probe::healthy(),
+        &config,
+        &DeployOptions {
+            source_bin: source,
+            verify: false,
+            health_timeout: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fs::read(&config.bin).unwrap(), b"new");
+    assert_eq!(
+        fs::read(config.install_dir().join("myapp.prev")).unwrap(),
+        b"old"
+    );
+    assert_eq!(report.old_pid, Some(100));
+    assert_eq!(report.new_pid, Some(101));
+    assert_eq!(backend.restarts(), 1);
+    assert!(report.health.ok);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn failed_health_check_restores_previous_binary_and_exits_3() {
+    let root = temp_root("rollback");
+    let config = config(&root);
+    write_executable(&config.bin, b"old");
+    let source = root.join("bad-build");
+    write_executable(&source, b"new");
+    let backend = MockBackend::new(200);
+
+    let error = deploy::deploy(
+        &backend,
+        &Probe::unhealthy(&backend),
+        &config,
+        &DeployOptions {
+            source_bin: source,
+            verify: false,
+            health_timeout: Some(1),
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<ExitError>().map(|error| error.code),
+        Some(3)
+    );
+    assert_eq!(fs::read(&config.bin).unwrap(), b"old");
+    assert_eq!(backend.restarts(), 2);
+    assert!(error.to_string().contains("rolled back to"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn rollback_restores_previous_binary() {
+    let root = temp_root("manual");
+    let config = config(&root);
+    write_executable(&config.bin, b"new");
+    write_executable(&config.install_dir().join("myapp.prev"), b"old");
+    let backend = MockBackend::new(300);
+
+    let report = deploy::rollback(&backend, &Probe::healthy(), &config, true)
+        .await
+        .unwrap();
+
+    assert_eq!(fs::read(&config.bin).unwrap(), b"old");
+    assert_eq!(report.old_pid, Some(300));
+    assert_eq!(report.new_pid, Some(301));
+    assert!(report.health.ok);
+    fs::remove_dir_all(&root).unwrap();
+}

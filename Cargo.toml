@@ -1,0 +1,37 @@
+[package]
+name = "rustpm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "PM2-style process manager for Rust services on systemd"
+license = "MIT"
+keywords = ["systemd", "process-manager", "pm2", "tui", "monitoring"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+comfy-table = "7"
+crossterm = "0.28"
+owo-colors = "4"
+ratatui = "0.29"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = "0.30"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "0.8"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="475" role="img" aria-label="rustpm monit"><rect width="100%" height="100%" rx="12" fill="#10151e"/><g font-family="monospace" font-size="14" xml:space="preserve">
+<text x="14" y="25" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">┌ Services (2) ─────────────────────┐┌ CPU % (5m) ──────────────────────┐┌ Memory (5m) max 49 MB ──────────┐</text>
+<text x="14" y="41" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<rect x="23" y="28" width="18" height="16" fill="#293244"/>
+<text x="23" y="41" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#7bdd9b">●</text>
+<rect x="41" y="28" width="126" height="16" fill="#293244"/>
+<text x="41" y="41" textLength="45" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">myapp</text>
+<rect x="167" y="28" width="54" height="16" fill="#293244"/>
+<text x="167" y="41" textLength="54" lengthAdjust="spacingAndGlyphs" fill="#7bdce6">  1.2%</text>
+<rect x="221" y="28" width="72" height="16" fill="#293244"/>
+<text x="221" y="41" textLength="72" lengthAdjust="spacingAndGlyphs" fill="#83b4ff">   48 MB</text>
+<rect x="293" y="28" width="45" height="16" fill="#293244"/>
+<text x="338" y="41" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">││</text>
+<text x="662" y="41" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">││</text>
+<text x="680" y="41" textLength="297" lengthAdjust="spacingAndGlyphs" fill="#83b4ff">                       ▁▂▂▃▄▅▆▆▇█</text>
+<text x="977" y="41" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="14" y="57" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="23" y="57" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#f8cd70">●</text>
+<text x="41" y="57" textLength="54" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">worker</text>
+<text x="167" y="57" textLength="54" lengthAdjust="spacingAndGlyphs" fill="#7bdce6">  0.0%</text>
+<text x="221" y="57" textLength="72" lengthAdjust="spacingAndGlyphs" fill="#83b4ff">    4 MB</text>
+<text x="293" y="57" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">     ││</text>
+<text x="356" y="57" textLength="234" lengthAdjust="spacingAndGlyphs" fill="#7bdd9b">   ▁          ▁          ▁</text>
+<text x="662" y="57" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">││</text>
+<text x="680" y="57" textLength="297" lengthAdjust="spacingAndGlyphs" fill="#83b4ff">             ▁▂▃▃▄▅▆▇▇███████████</text>
+<text x="977" y="57" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="14" y="73" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="73" textLength="297" lengthAdjust="spacingAndGlyphs" fill="#7bdd9b">  ▅█▁█ ▄▇ ▆  ▅█▁█ ▄▇ ▆  ▆█▁█ ▄▇ ▆</text>
+<text x="662" y="73" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">││</text>
+<text x="680" y="73" textLength="297" lengthAdjust="spacingAndGlyphs" fill="#83b4ff">  ▁▁▂▃▄▄▅▆▇██████████████████████</text>
+<text x="977" y="73" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="14" y="89" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="89" textLength="306" lengthAdjust="spacingAndGlyphs" fill="#7bdd9b"> ▇████▅████ ▇████▅████ ▇████▅████▄</text>
+<text x="662" y="89" textLength="18" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">││</text>
+<text x="680" y="89" textLength="297" lengthAdjust="spacingAndGlyphs" fill="#83b4ff">▇████████████████████████████████</text>
+<text x="977" y="89" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="14" y="105" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   │└──────────────────────────────────┘└─────────────────────────────────┘</text>
+<text x="14" y="121" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   │┌ Details ────────────────────────────────────────────────────────────┐</text>
+<text x="14" y="137" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="137" textLength="36" lengthAdjust="spacingAndGlyphs" fill="#949eaf">pid:</text>
+<text x="401" y="137" textLength="585" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">18231 · online · 0s uptime                                      │</text>
+<text x="14" y="153" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="153" textLength="81" lengthAdjust="spacingAndGlyphs" fill="#949eaf">restarts:</text>
+<text x="446" y="153" textLength="540" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">0 · port 3000                                              │</text>
+<text x="14" y="169" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="169" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#949eaf">binary:</text>
+<text x="428" y="169" textLength="558" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">/opt/myapp/myapp                                             │</text>
+<text x="14" y="185" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="185" textLength="90" lengthAdjust="spacingAndGlyphs" fill="#949eaf">last exit:</text>
+<text x="455" y="185" textLength="531" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">-                                                         │</text>
+<text x="14" y="201" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="201" textLength="63" lengthAdjust="spacingAndGlyphs" fill="#949eaf">health:</text>
+<text x="428" y="201" textLength="558" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">ok, 4 ms                                                     │</text>
+<text x="14" y="217" textLength="342" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││</text>
+<text x="356" y="217" textLength="81" lengthAdjust="spacingAndGlyphs" fill="#949eaf">analysis:</text>
+<text x="446" y="217" textLength="540" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">no findings                                                │</text>
+<text x="14" y="233" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││                                                                     │</text>
+<text x="14" y="249" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││                                                                     │</text>
+<text x="14" y="265" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││                                                                     │</text>
+<text x="14" y="281" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││                                                                     │</text>
+<text x="14" y="297" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                   ││                                                                     │</text>
+<text x="14" y="313" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">└───────────────────────────────────┘└─────────────────────────────────────────────────────────────────────┘</text>
+<text x="14" y="329" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">┌ Logs: myapp (4 lines) ───────────────────────────────────────────────────────────────────────────────────┐</text>
+<text x="14" y="345" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="23" y="345" textLength="108" lengthAdjust="spacingAndGlyphs" fill="#949eaf">00:00:00.123</text>
+<text x="140" y="345" textLength="36" lengthAdjust="spacingAndGlyphs" fill="#7bdd9b">INFO</text>
+<text x="194" y="345" textLength="792" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">INFO myapp: listening on 0.0.0.0:3000                                                  │</text>
+<text x="14" y="361" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="23" y="361" textLength="108" lengthAdjust="spacingAndGlyphs" fill="#949eaf">00:00:03.123</text>
+<text x="140" y="361" textLength="36" lengthAdjust="spacingAndGlyphs" fill="#7bdd9b">INFO</text>
+<text x="194" y="361" textLength="792" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">INFO myapp: GET /health 200 in 4 ms                                                    │</text>
+<text x="14" y="377" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="23" y="377" textLength="108" lengthAdjust="spacingAndGlyphs" fill="#949eaf">00:00:06.123</text>
+<text x="140" y="377" textLength="36" lengthAdjust="spacingAndGlyphs" fill="#f8cd70">WARN</text>
+<text x="194" y="377" textLength="792" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">WARN myapp::db: pool checkout took 276 ms                                              │</text>
+<text x="14" y="393" textLength="9" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│</text>
+<text x="23" y="393" textLength="108" lengthAdjust="spacingAndGlyphs" fill="#949eaf">00:00:09.123</text>
+<text x="140" y="393" textLength="36" lengthAdjust="spacingAndGlyphs" fill="#7bdd9b">INFO</text>
+<text x="194" y="393" textLength="792" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">INFO myapp: GET /api/items 200 in 11 ms                                                │</text>
+<text x="14" y="409" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                                                                                          │</text>
+<text x="14" y="425" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">│                                                                                                          │</text>
+<text x="14" y="441" textLength="972" lengthAdjust="spacingAndGlyphs" fill="#e4ecf6">└──────────────────────────────────────────────────────────────────────────────────────────────────────────┘</text>
+<text x="14" y="457" textLength="621" lengthAdjust="spacingAndGlyphs" fill="#949eaf">↑/↓ select  r restart  s start/stop  l logs  / filter  ? help  q quit</text>
+</g></svg>
