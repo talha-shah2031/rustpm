@@ -735,6 +735,9 @@ fn format_log_entry(entry: &LogEntry, show_service: bool, color: bool) -> String
         return format!("{timestamp} {level:<5} {message}");
     }
     let timestamp = timestamp.bright_black().to_string();
+    // Pad before wrapping in ANSI: a colored string's escape codes count towards the
+    // format width, so `{level:<5}` after styling would never align.
+    let level = format!("{level:<5}");
     let level = match entry.level {
         LogLevel::Error => level.red().bold().to_string(),
         LogLevel::Warn => level.yellow().bold().to_string(),
@@ -745,11 +748,11 @@ fn format_log_entry(entry: &LogEntry, show_service: bool, color: bool) -> String
     if show_service {
         let service = entry.source_service().unwrap_or("-");
         format!(
-            "{timestamp} {} {level:<5} {message}",
+            "{timestamp} {} {level} {message}",
             format!("{service:<10}").cyan()
         )
     } else {
-        format!("{timestamp} {level:<5} {message}")
+        format!("{timestamp} {level} {message}")
     }
 }
 

@@ -1,6 +1,10 @@
-use comfy_table::{presets::UTF8_FULL, Cell, ContentArrangement, Table};
+use comfy_table::{
+    modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Attribute, Cell, CellAlignment, Color,
+    ContentArrangement, Table,
+};
 use owo_colors::OwoColorize;
 use serde::Serialize;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use crate::health::HealthResult;
@@ -43,37 +47,202 @@ struct JsonRow<'a> {
     health: Option<String>,
 }
 
-pub fn render_table(rows: &[ServiceRow], color: bool) -> String {
+/// Width of a line as a terminal would render it, ignoring ANSI escape sequences.
+///
+/// `comfy-table` only knows how to ignore escapes when its `custom_styling` feature is
+/// enabled, so styling has to be applied through [`Cell::fg`] rather than by embedding
+/// codes in the cell text. This helper is what lets us verify that assumption.
+fn visible_width(line: &str) -> usize {
+    let mut width = 0;
+    let mut chars = line.chars().peekable();
+    while let Some(current) = chars.next() {
+        if current != '\u{1b}' {
+            width += 1;
+            continue;
+        }
+        match chars.peek() {
+            // CSI sequence: ESC [ ... final byte
+            Some('[') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            // OSC sequence: ESC ] ... BEL | ESC \
+            Some(']') => {
+                chars.next();
+                while let Some(next) = chars.next() {
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    width
+}
+
+/// Width of the terminal when stdout is interactive, if it can be determined.
+fn terminal_width() -> Option<u16> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    crossterm::terminal::size()
+        .ok()
+        .map(|(width, _)| width)
+        .filter(|width| *width > 0)
+}
+
+fn header_cell(label: &str, color: bool, alignment: CellAlignment) -> Cell {
+    let cell = Cell::new(label).set_alignment(alignment);
+    if color {
+        cell.fg(Color::Cyan).add_attribute(Attribute::Bold)
+    } else {
+        cell
+    }
+}
+
+fn right_cell(value: String, color: bool, foreground: Option<Color>, bold: bool) -> Cell {
+    let mut cell = Cell::new(value).set_alignment(CellAlignment::Right);
+    if color {
+        if let Some(foreground) = foreground {
+            cell = cell.fg(foreground);
+        }
+        if bold {
+            cell = cell.add_attribute(Attribute::Bold);
+        }
+    }
+    cell
+}
+
+fn status_cell(state: ServiceState, color: bool) -> Cell {
+    let cell = Cell::new(state.label());
+    if !color {
+        return cell;
+    }
+    match state {
+        ServiceState::Online => cell.fg(Color::Green).add_attribute(Attribute::Bold),
+        ServiceState::Restarting => cell.fg(Color::Yellow).add_attribute(Attribute::Bold),
+        ServiceState::Errored => cell.fg(Color::Red).add_attribute(Attribute::Bold),
+        ServiceState::Stopped | ServiceState::Stopping => cell.fg(Color::DarkGrey),
+        ServiceState::Unknown => cell.fg(Color::Magenta),
+    }
+}
+
+fn cpu_cell(cpu_percent: Option<f64>, color: bool) -> Cell {
+    let value = cpu_percent
+        .map(|cpu| format!("{cpu:.1}%"))
+        .unwrap_or_else(|| "-".to_string());
+    let mut cell = Cell::new(value).set_alignment(CellAlignment::Right);
+    if color {
+        cell = match cpu_percent {
+            Some(cpu) if cpu >= 80.0 => cell.fg(Color::Red).add_attribute(Attribute::Bold),
+            Some(cpu) if cpu >= 50.0 => cell.fg(Color::Yellow),
+            Some(_) => cell.fg(Color::Green),
+            None => cell.fg(Color::DarkGrey),
+        };
+    }
+    cell
+}
+
+fn build_row(id: usize, row: &ServiceRow, color: bool) -> Vec<Cell> {
+    let restarts = row.status.n_restarts;
+    vec![
+        right_cell(id.to_string(), color, Some(Color::DarkGrey), false),
+        {
+            let cell = Cell::new(&row.name);
+            if color {
+                cell.add_attribute(Attribute::Bold)
+            } else {
+                cell
+            }
+        },
+        status_cell(row.state(), color),
+        right_cell(
+            format_uptime(row.uptime_secs()),
+            color,
+            Some(Color::DarkGrey),
+            false,
+        ),
+        right_cell(
+            restarts.to_string(),
+            color,
+            if restarts > 0 {
+                Some(Color::Yellow)
+            } else {
+                Some(Color::DarkGrey)
+            },
+            restarts > 0,
+        ),
+        cpu_cell(row.cpu_percent, color),
+        right_cell(format_bytes(row.memory_bytes), color, None, false),
+        right_cell(
+            row.status
+                .main_pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            color,
+            Some(Color::DarkGrey),
+            false,
+        ),
+    ]
+}
+
+fn render_at_width(rows: &[ServiceRow], color: bool, width: Option<u16>) -> String {
     let mut table = Table::new();
     table
         .load_preset(UTF8_FULL)
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec![
-            "id", "name", "status", "uptime", "restarts", "cpu", "mem", "pid",
-        ]);
+        .apply_modifier(UTF8_ROUND_CORNERS)
+        .set_content_arrangement(ContentArrangement::Dynamic);
+
+    // Take over both width and styling instead of letting comfy-table probe the terminal.
+    // Auto-detection would stretch Dynamic columns across every spare cell on wide
+    // terminals, and would drop colours entirely whenever stdout is redirected. The
+    // `color` argument is already the caller's tty decision, so make it authoritative.
+    table.force_no_tty();
+    if color {
+        table.enforce_styling();
+    }
+    if let Some(width) = width {
+        table.set_width(width);
+    }
+
+    table.set_header(vec![
+        header_cell("id", color, CellAlignment::Right),
+        header_cell("name", color, CellAlignment::Left),
+        header_cell("status", color, CellAlignment::Left),
+        header_cell("uptime", color, CellAlignment::Right),
+        header_cell("restarts", color, CellAlignment::Right),
+        header_cell("cpu", color, CellAlignment::Right),
+        header_cell("mem", color, CellAlignment::Right),
+        header_cell("pid", color, CellAlignment::Right),
+    ]);
 
     for (id, row) in rows.iter().enumerate() {
-        table.add_row(vec![
-            Cell::new(id.to_string()),
-            Cell::new(&row.name),
-            Cell::new(status_text(row.state(), color)),
-            Cell::new(format_uptime(row.uptime_secs())),
-            Cell::new(row.status.n_restarts.to_string()),
-            Cell::new(
-                row.cpu_percent
-                    .map(|cpu| format!("{cpu:.1}%"))
-                    .unwrap_or_else(|| "-".to_string()),
-            ),
-            Cell::new(format_bytes(row.memory_bytes)),
-            Cell::new(
-                row.status
-                    .main_pid
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| "-".to_string()),
-            ),
-        ]);
+        table.add_row(build_row(id, row, color));
     }
+
     table.to_string()
+}
+
+pub fn render_table(rows: &[ServiceRow], color: bool) -> String {
+    let natural = render_at_width(rows, color, None);
+    let natural_width = natural.lines().map(visible_width).max().unwrap_or(0);
+    // Only re-render when the table would actually overflow; comfy-table then wraps the
+    // widest cells rather than letting the terminal hard-wrap the borders.
+    match terminal_width() {
+        Some(terminal) if natural_width > usize::from(terminal) => {
+            render_at_width(rows, color, Some(terminal))
+        }
+        _ => natural,
+    }
 }
 
 pub fn json_rows(rows: &[ServiceRow]) -> serde_json::Value {
@@ -111,7 +280,6 @@ pub fn status_text(state: ServiceState, color: bool) -> String {
 }
 
 pub fn color_enabled(no_color: bool) -> bool {
-    use std::io::IsTerminal;
     !no_color && std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
 }
 
@@ -149,6 +317,40 @@ mod tests {
         }
     }
 
+    fn fleet() -> Vec<ServiceRow> {
+        vec![
+            row(),
+            ServiceRow {
+                name: "tokenized-frontend".to_string(),
+                cpu_percent: Some(0.0),
+                memory_bytes: 52 * 1024 * 1024,
+                ..row()
+            },
+            ServiceRow {
+                name: "tokenized-python2".to_string(),
+                status: UnitStatus {
+                    n_restarts: 7,
+                    ..row().status
+                },
+                cpu_percent: Some(91.5),
+                memory_bytes: 43 * 1024 * 1024,
+                ..row()
+            },
+            ServiceRow {
+                name: "tokenized-rust".to_string(),
+                status: UnitStatus {
+                    active_state: "inactive".to_string(),
+                    sub_state: "dead".to_string(),
+                    main_pid: None,
+                    ..row().status
+                },
+                cpu_percent: None,
+                memory_bytes: 0,
+                ..row()
+            },
+        ]
+    }
+
     #[test]
     fn table_has_pm2_columns() {
         let rendered = render_table(&[row()], false);
@@ -162,6 +364,43 @@ mod tests {
         assert!(
             rendered.contains("19231") || rendered.contains("18231") || rendered.contains("42")
         );
+    }
+
+    /// Regression test: embedding raw ANSI in cell text inflates comfy-table's width
+    /// measurement, so every column after the status one drifts out of alignment.
+    #[test]
+    fn colored_table_stays_aligned() {
+        for color in [false, true] {
+            for width in [None, Some(40), Some(60), Some(200)] {
+                let rendered = match width {
+                    Some(width) => render_at_width(&fleet(), color, Some(width)),
+                    None => render_table(&fleet(), color),
+                };
+                let widths: Vec<usize> = rendered.lines().map(visible_width).collect();
+                assert!(
+                    widths.windows(2).all(|pair| pair[0] == pair[1]),
+                    "misaligned columns with color={color} width={width:?}: {widths:?}\n{rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn colored_table_emits_styling() {
+        let rendered = render_table(&fleet(), true);
+        assert!(
+            rendered.contains('\u{1b}'),
+            "expected ANSI styling: {rendered}"
+        );
+        let plain = render_table(&fleet(), false);
+        assert!(!plain.contains('\u{1b}'), "expected plain output: {plain}");
+    }
+
+    #[test]
+    fn visible_width_ignores_escapes() {
+        assert_eq!(visible_width("online"), 6);
+        assert_eq!(visible_width("\u{1b}[32monline\u{1b}[0m"), 6);
+        assert_eq!(visible_width("\u{1b}[1;31mERROR\u{1b}[0m  boom"), 11);
     }
 
     #[test]
