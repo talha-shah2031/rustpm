@@ -22,19 +22,25 @@ jobs:
       - name: Detect changed files
         id: diff
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git fetch --no-tags origin "${{ github.base_ref }}"
-            base="origin/${{ github.base_ref }}"
-          elif [ "${{ github.ref_type }}" = "tag" ]; then
-            tag_commit=$(git rev-parse "${GITHUB_REF_NAME}^{commit}")
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "$BASE_REF"
+            base="origin/$BASE_REF"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tag_commit=$(git rev-parse "${REF_NAME}^{commit}")
             base=$(git describe --tags --abbrev=0 "${tag_commit}^" 2>/dev/null || true)
             if [ -z "$base" ]; then
               base=$(git rev-list --max-parents=0 "$tag_commit" | tail -n1)
             fi
           else
-            base="${{ github.event.before }}"
+            base="$BEFORE_SHA"
           fi
 
           if [ -z "$base" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
