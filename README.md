@@ -7,6 +7,8 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/talha-shah2031/rustpm)
 ![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)
 
+![rustpm live terminal dashboard](docs/screenshots/dashboard.png)
+
 `rustpm` gives long-running Rust servers a compact, PM2-like workflow without a
 custom supervisor. It generates hardened systemd units, shows status and resource
 usage, tails journald logs, deploys new binaries with health checks and automatic
@@ -15,7 +17,20 @@ rollback, and renders everything in a live terminal dashboard.
 systemd remains the actual supervisor. There is no Node.js runtime, no background
 daemon to manage, and no second process tree to keep in sync.
 
-![rustpm terminal dashboard](docs/monit.svg)
+## Contents
+
+- [Highlights](#highlights)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [How to use](#how-to-use)
+- [Commands](#commands)
+- [Options](#options)
+- [Configuration](#configuration)
+- [Terminal dashboard](#terminal-dashboard)
+- [Exit codes](#exit-codes)
+- [Development](#development)
+- [Documentation](#documentation)
+- [License](#license)
 
 ## Highlights
 
@@ -71,32 +86,113 @@ cargo build --locked --release
 sudo install -m 755 target/release/rustpm /usr/local/bin/rustpm
 ```
 
-## Quickstart
+## How to use
 
-Assume the app is installed at `/opt/myapp/myapp`, listens on port 3000, and
-returns HTTP 200 from `/health`.
+The walkthrough below assumes a service binary at `/opt/myapp/myapp` that listens on
+port `3000` and answers `HTTP 200` on `/health`. Run `rustpm --help` or
+`rustpm <command> --help` for the full flag list of any command.
+
+### 1. Register and start a service
 
 ```sh
-# Register the service and start it
 sudo rustpm init --name myapp --bin /opt/myapp/myapp --port 3000 \
   --env-file /opt/myapp/.env --user ec2-user --start
+```
 
-# Inspect it
+`init` writes the service metadata to `/etc/rustpm/myapp.toml`, generates a hardened
+`rustpm-myapp.service` unit, enables it at boot, and — with `--start` — starts it
+right away. Omit `--env-file` when the app does not need one, or run `sudo rustpm
+init` with no flags to fill in the settings interactively.
+
+### 2. Check status
+
+```sh
 rustpm list
+```
+
+![rustpm list output showing four online services](docs/screenshots/list.png)
+
+*`rustpm list` — the PM2-style status table, with a row per managed service*
+
+| Column | Meaning |
+| --- | --- |
+| `id` | Numeric index. Every command that accepts a name also accepts this id (`rustpm restart 2`). |
+| `name` | Service name passed to `init --name`. |
+| `status` | `online`, `restarting`, `errored`, `stopped`, `stopping`, or `unknown`. |
+| `uptime` | How long the current process has been running. |
+| `restarts` | Times systemd restarted the unit since it was last started. |
+| `cpu` | CPU usage sampled over a 500 ms window (skip it with `--no-cpu`). |
+| `mem` | Resident memory used by the service process. |
+| `pid` | Main PID reported by systemd. |
+
+Add `--json` for machine-readable output (`rustpm list --json`).
+
+### 3. Read logs
+
+```sh
+# Follow logs, keeping one hour of history, matching two patterns
 rustpm logs myapp --since 1h --grep 'database|timeout'
+
+# Print errors only, then exit
+rustpm logs myapp --err --no-follow -n 500
+```
+
+Logs come from journald. `--since` accepts journalctl-style values (`1h`, `today`,
+`2026-01-01 00:00`), `--err` restricts the output to error and more severe levels,
+and `all` works anywhere a service name is accepted.
+
+### 4. Watch everything in one screen
+
+```sh
 rustpm monit
+```
 
-# Deploy a new build (health checked, with rollback)
+Opens the live dashboard shown at the top of this README: services, CPU and memory
+history, service details, and the log tail. See
+[Terminal dashboard](#terminal-dashboard) for the key bindings.
+
+### 5. Deploy a new build
+
+```sh
 sudo rustpm deploy myapp --bin ./target/release/myapp
+```
 
-# Restore the previous binary if needed
+The new binary is copied into place atomically, the service is restarted, and
+`/health` is polled until it is ready. If the health check fails, rustpm restores the
+previous binary automatically. Add `--verify` to run the binary's `--version` before
+installing it, and `--health-timeout` to override the configured timeout.
+
+### 6. Roll back when needed
+
+```sh
 sudo rustpm rollback myapp
 ```
 
-`init` enables boot startup even without `--start`. Omit `--env-file` if the app does
-not need one, or run `sudo rustpm init` to enter the settings interactively.
+Restores the previous binary and restarts the service, then runs the health check
+again (skip it with `--no-health`).
 
-`list`, `logs`, `info`, and `monit` can run without sudo. Reading journald usually
+### 7. Check the fleet
+
+```sh
+sudo rustpm doctor
+```
+
+Runs the operational checks across every managed service: crash loops, memory growth,
+error spikes, OOM kills, fd/disk pressure, and configuration drift.
+
+### Everyday operations
+
+```sh
+rustpm info myapp                       # full detail for one service
+rustpm restart myapp                    # or: rustpm restart all
+sudo rustpm stop myapp                  # id and `all` work everywhere
+sudo rustpm reload myapp                # graceful SIGHUP reload
+sudo rustpm disable myapp               # keep it out of the boot sequence
+sudo rustpm delete myapp                # stop, disable, and remove it
+rustpm completions bash > /etc/bash_completion.d/rustpm
+```
+
+`list`, `logs`, `info`, and `monit` run without sudo. Reading journald usually
 requires membership in the `systemd-journal` group and a fresh login.
 
 ## Commands
@@ -153,7 +249,7 @@ Advanced environment overrides: `RUSTPM_CONFIG_DIR`, `RUSTPM_UNIT_DIR`,
 | `--start` | `init` | Start the service after installing it. |
 | `--no-sudo` | `init` | Do not re-exec through sudo when not root. |
 | `--no-cpu` | `list` | Skip the 500 ms CPU sampling window. |
-| `--lines N` | `logs` | Number of historical lines (default: 100). |
+| `--lines N`, `-n N` | `logs` | Number of historical lines (default: 100). |
 | `--since VALUE` | `logs` | journalctl-style time filter, e.g. `1h`, `today`. |
 | `--err` | `logs` | Show only error and more severe messages. |
 | `--grep REGEX` | `logs` | Filter messages with a regular expression. |
@@ -216,15 +312,24 @@ Notes:
 
 ## Terminal dashboard
 
-`rustpm monit` opens the live dashboard:
+`rustpm monit` opens the live dashboard shown at the top of this README:
+
+| Panel | Contents |
+| --- | --- |
+| **Services** | Every managed service with its status dot, CPU %, and memory. |
+| **CPU % (5m)** | Five-minute CPU history for the selected service. |
+| **Memory (5m)** | Five-minute memory history, with the peak shown in the panel title. |
+| **Details** | PID, status, uptime, restarts, port, binary path, last boot, health check result, and analysis findings. |
+| **Logs** | Tail of the selected service's journald log. |
 
 | Key | Action |
 | --- | --- |
-| `↑` / `↓` | Select a service. |
+| `↑` / `↓` (or `k` / `j`) | Select a service. |
 | `r` | Restart the selected service. |
 | `s` | Start or stop the selected service. |
 | `l` | Toggle fullscreen logs. |
-| `/` | Filter logs with a regex. |
+| `/` | Filter logs with a regex (`Enter` applies, `Esc` cancels). |
+| `Esc` | Clear the active log filter. |
 | `?` | Show help. |
 | `q` | Quit. |
 
@@ -247,7 +352,6 @@ trends and latency percentiles.
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo run --locked --example render_monit   # regenerate docs/monit.svg
 ```
 
 Static musl builds:
