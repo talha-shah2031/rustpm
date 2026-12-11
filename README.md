@@ -30,6 +30,7 @@ daemon to manage, and no second process tree to keep in sync.
 - [Exit codes](#exit-codes)
 - [Development](#development)
 - [Documentation](#documentation)
+- [Contributing](#contributing)
 - [License](#license)
 
 ## Highlights
@@ -367,6 +368,22 @@ On a non-Linux host, use a musl cross toolchain such as `cargo-zigbuild`.
 ## Documentation
 
 - [Implementation decisions and tradeoffs](docs/DECISIONS.md)
+
+## Contributing
+
+Contributions are welcome — bug reports, documentation fixes, and pull requests
+alike. [CONTRIBUTING.md](CONTRIBUTING.md) covers the development setup, the project
+layout, coding standards, commit conventions, and the pull request checklist.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Found a bug or have an idea?
+[Open an issue](https://github.com/talha-shah2031/rustpm/issues) first for anything
+larger than a typo.
 
 ## License
 
