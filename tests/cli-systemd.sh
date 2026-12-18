@@ -10,7 +10,9 @@ port=43210
 args=(--config-dir "$scratch/registry" --state-dir "$scratch/state" --no-color)
 app="$scratch/demo app"
 workdir="$scratch/working dir"
-mkdir "$workdir"
+# Keep the registry directory owned by the runner so it can unlink the lock
+# file created by a privileged command during cleanup.
+mkdir "$workdir" "$scratch/registry"
 
 cleanup() {
   local result=$?
