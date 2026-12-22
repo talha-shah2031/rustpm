@@ -10,6 +10,7 @@
 [![Release](https://img.shields.io/github/v/release/talha-shah2031/rustpm)](https://github.com/talha-shah2031/rustpm/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/talha-shah2031/rustpm)
 ![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/rustpm/)
 
 ![rustpm live terminal dashboard](docs/screenshots/dashboard.png)
 
