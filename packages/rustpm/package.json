@@ -1,0 +1,41 @@
+{
+  "name": "rustpm",
+  "version": "0.1.2",
+  "description": "PM2-style process manager for Rust services on systemd",
+  "license": "MIT",
+  "author": "talha-shah2031",
+  "homepage": "https://github.com/talha-shah2031/rustpm#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/talha-shah2031/rustpm.git",
+    "directory": "packages/rustpm"
+  },
+  "bugs": {
+    "url": "https://github.com/talha-shah2031/rustpm/issues"
+  },
+  "keywords": [
+    "systemd",
+    "process-manager",
+    "pm2",
+    "tui",
+    "monitoring",
+    "rust"
+  ],
+  "bin": {
+    "rustpm": "bin/rustpm"
+  },
+  "files": [
+    "bin/rustpm"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "optionalDependencies": {
+    "rustpm-linux-x64": "0.1.2",
+    "rustpm-linux-arm64": "0.1.2"
+  }
+}

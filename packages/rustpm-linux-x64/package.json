@@ -1,0 +1,25 @@
+{
+  "name": "rustpm-linux-x64",
+  "version": "0.1.2",
+  "description": "Linux x64 static musl binary for rustpm",
+  "license": "MIT",
+  "author": "talha-shah2031",
+  "homepage": "https://github.com/talha-shah2031/rustpm#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/talha-shah2031/rustpm.git",
+    "directory": "packages/rustpm-linux-x64"
+  },
+  "bugs": {
+    "url": "https://github.com/talha-shah2031/rustpm/issues"
+  },
+  "files": [
+    "bin/rustpm"
+  ],
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ]
+}

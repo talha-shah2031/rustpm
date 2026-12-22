@@ -145,6 +145,8 @@ On a non-Linux host, use a musl cross toolchain such as `cargo-zigbuild`.
 | `tests/` | Integration tests. |
 | `docs/DECISIONS.md` | Design decisions and tradeoffs — read it before changing behaviour. |
 | `install.sh` | Release installer. |
+| `packages/` | npm manifests and the `rustpm` launcher; platform binaries are stamped in at release time. |
+| `scripts/` | Release helpers for preparing and publishing the npm packages. |
 | `.github/workflows/release.yml` | CI and release pipeline. |
 
 The crate is split into a library (`src/lib.rs`) and a thin binary, so most logic is
@@ -228,9 +230,9 @@ requests. A `changes` job diffs against the base commit and gates everything els
 
 | Job | Runs when | What it does |
 | --- | --- | --- |
-| `test` | `src`, `tests`, `examples`, `Cargo.toml`, `Cargo.lock`, `install.sh`, or `.github/workflows` changed | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test` |
+| `test` | `src`, `tests`, `examples`, `Cargo.toml`, `Cargo.lock`, `install.sh`, `packages`, `scripts`, or `.github/workflows` changed | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, shell syntax checks |
 | `musl` | same paths as `test` | Static `x86_64` and `aarch64` builds, verifies the binaries are fully static, then runs a real systemd smoke test (`init` → `list` → `restart` → `logs` → `stop`) |
-| `publish` | a `v*` tag **and** `src`/`tests`/`examples`/`Cargo.*` changed | Creates the GitHub release from the built artifacts |
+| `publish` | a `v*` tag **and** `src`/`tests`/`examples`/`Cargo.*`/`packages`/`scripts` changed | Creates the GitHub release and publishes the npm packages from the built artifacts |
 
 Documentation-only changes (`README.md`, `docs/`, this file) skip `test` and
 `musl` entirely. Releases are never produced from a plain push to `main`.
@@ -247,10 +249,27 @@ For maintainers:
    git push origin v0.2.0
    ```
 
-3. The `publish` job builds the musl binaries, verifies they are on `main`, and runs
-   `gh release create` with the assets, checksums, and `install.sh`.
+3. The `publish` job verifies the musl binaries are on `main`, checks that
+   `Cargo.toml` matches the tag, and creates or updates the GitHub release with the
+   assets, checksums, and `install.sh`.
+4. It then stamps the tag version and binaries into `packages/`, publishes
+   `rustpm-linux-x64` and `rustpm-linux-arm64`, and publishes the `rustpm` wrapper
+   package. Already-published versions are skipped, so a failed run can be re-run.
 
-Keep the `version` field in `Cargo.toml` in sync with the tag you cut.
+Keep the `version` field in `Cargo.toml` in sync with the tag you cut; the workflow
+fails before releasing if they differ.
+
+### npm publishing setup
+
+One-time setup for the repository owner:
+
+1. Add an npm access token with publish access for the new packages as the
+   repository secret `NPM_TOKEN` (the workflow uses it when the secret is set). Cut
+   the first `v*` tag so the workflow creates `rustpm-linux-x64`,
+   `rustpm-linux-arm64`, and `rustpm` on npm.
+2. On npmjs.com, add a **Trusted Publisher** for each package: GitHub owner
+   `talha-shah2031`, repository `rustpm`, workflow `release.yml`. After that, remove
+   the `NPM_TOKEN` secret; releases authenticate through GitHub OIDC with provenance.
 
 ## License
 

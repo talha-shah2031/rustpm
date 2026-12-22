@@ -60,6 +60,7 @@ daemon to manage, and no second process tree to keep in sync.
 - `x86_64` or `aarch64`
 - `sudo` for service management
 - Rust 1.95 or newer (only when building from source)
+- Node.js and npm (only when installing from npm)
 
 Targets Ubuntu 24.04 and Amazon Linux 2023 on x86_64 and aarch64.
 
@@ -74,6 +75,17 @@ curl -fsSL "https://github.com/$RUSTPM_REPO/releases/latest/download/install.sh"
 
 The installer picks the musl binary for your architecture, verifies it against the
 release checksum, and installs `/usr/local/bin/rustpm`.
+
+### npm
+
+```sh
+npm install -g rustpm
+```
+
+The npm package ships the static musl binary for `x86_64` or `aarch64` Linux. Node.js
+is only needed to install: the `rustpm` command is a small POSIX shell launcher that
+execs the platform binary directly, so it keeps working under `sudo` even when Node
+is not on root's `PATH`.
 
 ### Pin a version
 
