@@ -3,6 +3,23 @@ import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from 
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const repoUrl = "https://github.com/talha-shah2031/rustpm";
+
+function npmReadme(markdown) {
+  return markdown
+    .replace(
+      /(!?)\[([^\]]*)\]\((?!https?:|#|mailto:)([^)\s]+)((?:\s+"[^"]*")?)\)/g,
+      (match, bang, text, path, title) => {
+        const base = bang ? `${repoUrl}/raw/HEAD/` : `${repoUrl}/blob/HEAD/`;
+        return `${bang}[${text}](${base}${path}${title})`;
+      },
+    )
+    .replace(
+      /(<img[^>]+src=")(?!https?:)([^"]+)(")/g,
+      `$1${repoUrl}/raw/HEAD/$2$3`,
+    );
+}
+
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const version = process.argv[2]?.replace(/^v/, "");
 const dist = resolve(root, process.argv[3] ?? "dist");
@@ -23,6 +40,9 @@ const platforms = [
 const rootManifestPath = resolve(root, "packages/rustpm/package.json");
 const rootManifest = JSON.parse(readFileSync(rootManifestPath, "utf8"));
 
+const readme = npmReadme(readFileSync(resolve(root, "README.md"), "utf8"));
+const license = readFileSync(resolve(root, "LICENSE"), "utf8");
+
 for (const { packageDir, asset } of platforms) {
   const packageRoot = resolve(root, "packages", packageDir);
   const manifestPath = resolve(packageRoot, "package.json");
@@ -42,5 +62,11 @@ for (const { packageDir, asset } of platforms) {
 
 rootManifest.version = version;
 writeFileSync(rootManifestPath, `${JSON.stringify(rootManifest, null, 2)}\n`);
+
+for (const packageDir of ["rustpm-linux-x64", "rustpm-linux-arm64", "rustpm"]) {
+  const packageRoot = resolve(root, "packages", packageDir);
+  writeFileSync(resolve(packageRoot, "README.md"), readme);
+  writeFileSync(resolve(packageRoot, "LICENSE"), license);
+}
 
 console.log(`Prepared rustpm npm packages for version ${version}`);

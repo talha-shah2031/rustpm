@@ -37,5 +37,8 @@
   "optionalDependencies": {
     "rustpm-linux-x64": "0.1.2",
     "rustpm-linux-arm64": "0.1.2"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

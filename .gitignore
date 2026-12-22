@@ -5,3 +5,5 @@
 config.bat
 node_modules
 packages/rustpm-linux-*/bin/rustpm
+packages/*/README.md
+packages/*/LICENSE
