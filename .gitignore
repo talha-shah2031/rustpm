@@ -4,4 +4,4 @@
 *.log
 config.bat
 node_modules
-packages/*/bin/rustpm
+packages/rustpm-linux-*/bin/rustpm

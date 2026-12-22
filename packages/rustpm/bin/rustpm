@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+case "$(uname -s)" in
+    Linux) ;;
+    *)
+        echo "rustpm: requires Linux with systemd and journald" >&2
+        exit 1
+        ;;
+esac
+
+case "$(uname -m)" in
+    x86_64|amd64) package=rustpm-linux-x64 ;;
+    aarch64|arm64) package=rustpm-linux-arm64 ;;
+    *)
+        echo "rustpm: unsupported CPU architecture: $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
+# Resolve npm's global/local bin symlink so we locate the platform package even
+# when invoked through sudo (where node may not be on PATH).
+self=$0
+if command -v readlink >/dev/null 2>&1; then
+    resolved=$(readlink -f "$self" 2>/dev/null || true)
+    if [ -n "$resolved" ]; then
+        self=$resolved
+    fi
+fi
+
+bin_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
+package_dir=$(dirname -- "$bin_dir")
+node_modules=$(dirname -- "$package_dir")
+
+for candidate in \
+    "$package_dir/node_modules/$package/bin/rustpm" \
+    "$node_modules/$package/bin/rustpm"; do
+    if [ -x "$candidate" ]; then
+        exec "$candidate" "$@"
+    fi
+done
+
+echo "rustpm: missing platform binary $package; reinstall with: npm install -g rustpm" >&2
+exit 1
