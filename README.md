@@ -8,6 +8,7 @@
 
 [![CI](https://github.com/talha-shah2031/rustpm/actions/workflows/release.yml/badge.svg)](https://github.com/talha-shah2031/rustpm/actions/workflows/release.yml)
 [![Release](https://img.shields.io/github/v/release/talha-shah2031/rustpm)](https://github.com/talha-shah2031/rustpm/releases)
+[![npm](https://img.shields.io/npm/v/rustpm)](https://www.npmjs.com/package/rustpm)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/talha-shah2031/rustpm)
 ![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange)
 [![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/rustpm/)
@@ -82,10 +83,12 @@ release checksum, and installs `/usr/local/bin/rustpm`.
 npm install -g rustpm
 ```
 
-The npm package ships the static musl binary for `x86_64` or `aarch64` Linux. Node.js
-is only needed to install: the `rustpm` command is a small POSIX shell launcher that
-execs the platform binary directly, so it keeps working under `sudo` even when Node
-is not on root's `PATH`.
+Installing [`rustpm`](https://www.npmjs.com/package/rustpm) pulls in the static musl
+binary for your platform: [`rustpm-linux-x64`](https://www.npmjs.com/package/rustpm-linux-x64)
+for `x86_64` or [`rustpm-linux-arm64`](https://www.npmjs.com/package/rustpm-linux-arm64)
+for `aarch64`. Node.js is only needed to install: the `rustpm` command is a small
+POSIX shell launcher that execs the platform binary directly, so it keeps working
+under `sudo` even when Node is not on root's `PATH`.
 
 ### Pin a version
 

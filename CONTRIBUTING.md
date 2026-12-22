@@ -232,7 +232,7 @@ requests. A `changes` job diffs against the base commit and gates everything els
 | --- | --- | --- |
 | `test` | `src`, `tests`, `examples`, `Cargo.toml`, `Cargo.lock`, `install.sh`, `packages`, `scripts`, or `.github/workflows` changed | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, shell syntax checks |
 | `musl` | same paths as `test` | Static `x86_64` and `aarch64` builds, verifies the binaries are fully static, then runs a real systemd smoke test (`init` → `list` → `restart` → `logs` → `stop`) |
-| `publish` | a `v*` tag **and** `src`/`tests`/`examples`/`Cargo.*`/`packages`/`scripts` changed | Creates the GitHub release and publishes the npm packages from the built artifacts |
+| `publish` | a `v*` tag **and** `src`/`tests`/`examples`/`Cargo.*`/`packages`/`scripts` changed | Creates the GitHub release and publishes to npmjs.com and GitHub Packages |
 
 Documentation-only changes (`README.md`, `docs/`, this file) skip `test` and
 `musl` entirely. Releases are never produced from a plain push to `main`.
@@ -254,7 +254,9 @@ For maintainers:
    assets, checksums, and `install.sh`.
 4. It then stamps the tag version and binaries into `packages/`, publishes
    `rustpm-linux-x64` and `rustpm-linux-arm64`, and publishes the `rustpm` wrapper
-   package. Already-published versions are skipped, so a failed run can be re-run.
+   package to npmjs.com. It publishes the same three packages under the
+   `@talha-shah2031` scope to GitHub Packages. Already-published versions are
+   skipped per registry, so a failed run can be re-run.
 
 Keep the `version` field in `Cargo.toml` in sync with the tag you cut; the workflow
 fails before releasing if they differ.
@@ -270,6 +272,14 @@ One-time setup for the repository owner:
 2. On npmjs.com, add a **Trusted Publisher** for each package: GitHub owner
    `talha-shah2031`, repository `rustpm`, workflow `release.yml`. After that, remove
    the `NPM_TOKEN` secret; releases authenticate through GitHub OIDC with provenance.
+
+### GitHub Packages visibility
+
+The workflow uses `GITHUB_TOKEN` to publish the scoped packages and links them to
+this repository through their `repository` metadata. After the first publish,
+open **Package settings → Change visibility** for each of the three packages and
+make them **Public** so visitors can see them in the repository's **Packages**
+section.
 
 ## License
 

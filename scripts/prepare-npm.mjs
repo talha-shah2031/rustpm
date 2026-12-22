@@ -23,12 +23,14 @@ function npmReadme(markdown) {
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const version = process.argv[2]?.replace(/^v/, "");
 const dist = resolve(root, process.argv[3] ?? "dist");
+const scope = process.argv[4]?.toLowerCase();
 
 if (
   !version ||
-  !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)
+  !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version) ||
+  (scope !== undefined && !/^@[a-z0-9-]+$/.test(scope))
 ) {
-  console.error("usage: node scripts/prepare-npm.mjs <version> [dist-dir]");
+  console.error("usage: node scripts/prepare-npm.mjs <version> [dist-dir] [@github-owner]");
   process.exit(2);
 }
 
@@ -43,12 +45,22 @@ const rootManifest = JSON.parse(readFileSync(rootManifestPath, "utf8"));
 const readme = npmReadme(readFileSync(resolve(root, "README.md"), "utf8"));
 const license = readFileSync(resolve(root, "LICENSE"), "utf8");
 
+function prepareManifest(manifest, name) {
+  manifest.name = scope ? `${scope}/${name}` : name;
+  manifest.version = version;
+  // GitHub Packages visibility is managed in the package settings.
+  manifest.publishConfig = scope
+    ? { registry: "https://npm.pkg.github.com" }
+    : { access: "public" };
+}
+
 for (const { packageDir, asset } of platforms) {
   const packageRoot = resolve(root, "packages", packageDir);
   const manifestPath = resolve(packageRoot, "package.json");
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 
-  manifest.version = version;
+  delete rootManifest.optionalDependencies[manifest.name];
+  prepareManifest(manifest, packageDir);
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
   const binDir = resolve(packageRoot, "bin");
@@ -60,7 +72,7 @@ for (const { packageDir, asset } of platforms) {
   rootManifest.optionalDependencies[manifest.name] = version;
 }
 
-rootManifest.version = version;
+prepareManifest(rootManifest, "rustpm");
 writeFileSync(rootManifestPath, `${JSON.stringify(rootManifest, null, 2)}\n`);
 
 for (const packageDir of ["rustpm-linux-x64", "rustpm-linux-arm64", "rustpm"]) {

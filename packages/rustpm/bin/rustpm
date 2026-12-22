@@ -31,6 +31,14 @@ fi
 bin_dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
 package_dir=$(dirname -- "$bin_dir")
 node_modules=$(dirname -- "$package_dir")
+scope=
+case "${node_modules##*/}" in
+    @*)
+        scope="${node_modules##*/}/"
+        node_modules=$(dirname -- "$node_modules")
+        ;;
+esac
+package="$scope$package"
 
 for candidate in \
     "$package_dir/node_modules/$package/bin/rustpm" \
@@ -40,5 +48,5 @@ for candidate in \
     fi
 done
 
-echo "rustpm: missing platform binary $package; reinstall with: npm install -g rustpm" >&2
+echo "rustpm: missing platform binary $package; reinstall with: npm install -g ${scope}rustpm" >&2
 exit 1

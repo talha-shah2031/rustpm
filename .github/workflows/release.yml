@@ -135,6 +135,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      packages: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -204,3 +205,21 @@ jobs:
           fi
           cd "$PROJECT_DIR"
           sh scripts/publish-npm.sh
+      - uses: actions/setup-node@v4
+        if: steps.release_ref.outputs.on_main == 'true'
+        with:
+          node-version: '24'
+          registry-url: https://npm.pkg.github.com
+          scope: ${{ github.repository_owner }}
+      - name: Publish to GitHub Packages
+        if: steps.release_ref.outputs.on_main == 'true'
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          PROJECT_DIR: ${{ vars.RUSTPM_PROJECT_DIR || '.' }}
+          PACKAGE_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          node scripts/prepare-npm.mjs "${GITHUB_REF_NAME#v}" "$GITHUB_WORKSPACE/dist" "@$PACKAGE_OWNER"
+          sh scripts/publish-npm.sh github
