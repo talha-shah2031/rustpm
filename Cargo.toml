@@ -1,6 +1,6 @@
 [package]
 name = "rustpm"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 rust-version = "1.95"
 description = "PM2-style process manager for Rust services on systemd"
