@@ -238,7 +238,7 @@ pub struct StartArgs {
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Port used for HTTP health checks.
+    /// Port exposed by the service (used for health checks).
     #[arg(long, requires = "name", value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
 

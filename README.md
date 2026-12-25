@@ -43,9 +43,10 @@ daemon to manage, and no second process tree to keep in sync.
 
 - **systemd-native** — creates `rustpm-<name>.service` units with hardening,
   resource limits, restart policy, and journald logging.
-- **PM2-style status** — status, uptime, restart count, CPU, memory, and PID in one
-  table, with JSON output for scripts.
-- **Safe deploys** — atomic binary replacement, HTTP readiness checks, and automatic
+- **PM2-style status** — status, uptime, lifetime restart count, CPU, memory, and
+  PID in one table, with JSON output for scripts.
+- **Safe deploys** — atomic binary replacement, HTTP or TCP readiness checks (or
+  health checks disabled for workers), a post-start stability window, and automatic
   rollback to the previous binary on failure.
 - **Live dashboard** — services, metrics, log tail, and analysis findings in a single
   terminal view (`rustpm monit`).
@@ -53,6 +54,9 @@ daemon to manage, and no second process tree to keep in sync.
   common Rust/tracing log levels.
 - **Operational checks** — `rustpm doctor` detects crash loops, memory growth, error
   spikes, OOM kills, fd/disk pressure, and configuration drift.
+- **Self-update** — `rustpm check update` and `rustpm update <version|latest>` verify
+  the published checksum and binary before an atomic replacement, keeping the
+  previous binary as a backup.
 - **Single static binary** — musl builds for `x86_64` and `aarch64`, Rustls only.
 
 ## Requirements
@@ -98,6 +102,33 @@ export RUSTPM_VERSION=v0.1.0
 curl -fsSL "https://github.com/$RUSTPM_REPO/releases/latest/download/install.sh" | sh
 ```
 
+### Updating rustpm
+
+```sh
+rustpm check update           # read-only; no root needed, supports --json
+sudo rustpm update latest
+sudo rustpm update 0.1.4      # or v0.1.4; an older version prints a downgrade notice
+```
+
+`check update` prints the installed version, the latest GitHub release, and whether
+an update is available. `update` resolves the release for your architecture
+(`rustpm-x86_64-unknown-linux-musl` or `rustpm-aarch64-unknown-linux-musl`), downloads
+the binary and its published `.sha256`, verifies the checksum before changing
+anything on disk, runs the downloaded binary with `--version`, atomically replaces
+the current binary, and keeps the previous one as `<binary>.previous` (for example
+`/usr/local/bin/rustpm.previous`). If `rustpm-agent.service` is installed, it is
+restarted; managed services are never restarted. Unknown versions, checksum or
+version-validation failures, network errors, and GitHub API rate limits produce a
+clear error and a non-zero exit code. If the current binary is not writable, run the
+command with `sudo`.
+
+npm-managed installations are never overwritten. Invoking `rustpm update` from an
+npm-installed binary prints the equivalent npm command instead:
+
+```sh
+npm install -g rustpm@0.1.5
+```
+
 ### Build from source
 
 ```sh
@@ -124,6 +155,14 @@ sudo rustpm init --name myapp --bin /opt/myapp/myapp --port 3000 \
 `rustpm-myapp.service` unit, enables it at boot, and — with `--start` — starts it
 right away. Omit `--env-file` when the app does not need one, or run `sudo rustpm
 init` with no flags to fill in the settings interactively.
+
+`--port` is optional and has no default. When it is omitted, the service has no port
+and no health probe is ever sent. Existing metadata files are never silently
+rewritten or migrated: a file without `port` stays portless, and existing ports are
+left unchanged. For a non-HTTP service, use `--health-type tcp` with `--port` for a
+TCP connect check, or `--health-type none` (with or without a port) to disable
+probing. If a health check fails on what is actually a worker, the error suggests
+setting `type = "none"` in the service's exact `/etc/rustpm/<name>.toml` file.
 
 To register and start a binary in one command, use `start` with `--name`.
 The binary path can be relative to your current directory:
@@ -154,7 +193,7 @@ rustpm list
 | `name` | Service name passed to `init --name`. |
 | `status` | `online`, `restarting`, `errored`, `stopped`, `stopping`, or `unknown`. |
 | `uptime` | How long the current process has been running. |
-| `restarts` | Times systemd restarted the unit since it was last started. |
+| `restarts` | Lifetime restart total maintained by rustpm: systemd automatic restarts plus CLI/TUI/deploy/rollback restarts. |
 | `cpu` | CPU usage sampled over a 500 ms window (skip it with `--no-cpu`). |
 | `mem` | Resident memory used by the service process. |
 | `pid` | Main PID reported by systemd. |
@@ -163,12 +202,25 @@ Use `rustpm list --wide` to show four more columns:
 
 | Column | Meaning |
 | --- | --- |
-| `port` | Configured HTTP health-check port. |
+| `port` | Configured health-check port, if any. |
 | `boot` | systemd unit file state, such as `enabled`, `disabled`, or `masked`. |
 | `user` | Configured service account (defaults to `root` when unset). |
 | `health` | Cached result from the optional metrics agent: `healthy`, `unhealthy`, `stale`, or `-` when unavailable. Results older than 30 seconds or from before the current run are stale. Listing never sends health-check requests. |
 
 Use `rustpm list --json` for scripts or `rustpm list --wide --json` for the extra fields.
+
+The `restarts` total is persisted per service under
+`$state_dir/restarts/<name>.json` (default `/var/lib/rustpm/restarts/`), outside the
+prunable metrics store. It is shown in `list`, `info`, JSON output, and the dashboard.
+rustpm reads the raw systemd `NRestarts` counter before any start, restart, stop,
+reset-failed, deploy, or rollback, absorbs any increase into the lifetime total, and
+resets its internal "seen" baseline after RustPM-performed starts/restarts or
+`reset-failed`. It also stores the kernel boot ID and resets only the baseline when
+the machine reboots, so a reboot does not count old restarts again or reduce the
+total. systemd's own counter starts over at boot, and automatic restarts are only
+absorbed when rustpm next reads the service status (for example `list`,
+`info`, or `monit`); a restart that happens and is reset or deleted externally before
+any rustpm read can be missed. Deleting a service removes its counter file.
 
 ### 3. Read logs
 
@@ -200,10 +252,16 @@ history, service details, and the log tail. See
 sudo rustpm deploy myapp --bin ./target/release/myapp
 ```
 
-The new binary is copied into place atomically, the service is restarted, and
-`/health` is polled until it is ready. If the health check fails, rustpm restores the
-previous binary automatically. Add `--verify` to run the binary's `--version` before
-installing it, and `--health-timeout` to override the configured timeout.
+The new binary is copied into place atomically and the service is restarted. HTTP
+(S) or TCP connect readiness is polled until `health.timeout_secs`; after a
+successful probe the service must stay online for a 3-second stability window with
+the same PID and no new automatic restarts. Services without a probe (no `port`, or
+`health.type = "none"`) skip probing and must stay stable for 10 seconds instead.
+If the new binary crashes — even once immediately after starting — rustpm reports a
+failure and restores the previous binary automatically. Add `--verify` to run the
+binary's `--version` before installing it, and `--health-timeout` to override the
+configured timeout. The service enters systemd's `failed`/`errored` state if it
+exhausts the configured start-limit burst.
 
 ### 6. Roll back when needed
 
@@ -211,8 +269,8 @@ installing it, and `--health-timeout` to override the configured timeout.
 sudo rustpm rollback myapp
 ```
 
-Restores the previous binary and restarts the service, then runs the health check
-again (skip it with `--no-health`).
+Restores the previous binary and restarts the service, then runs the same readiness
+and stability checks as deploy (skip them with `--no-health`).
 
 ### 7. Check the fleet
 
@@ -223,20 +281,47 @@ sudo rustpm doctor
 Runs the operational checks across every managed service: crash loops, memory growth,
 error spikes, OOM kills, fd/disk pressure, and configuration drift.
 
+### 8. Save the fleet boot state
+
+```sh
+sudo rustpm save
+```
+
+Synchronizes boot enablement with what is running right now and prints only actual
+changes:
+
+| Current state | What `save` does |
+| --- | --- |
+| Online | Enables at boot if it is not already persistently enabled. |
+| Stopped | Disables at boot if it was enabled. |
+| Errored / Restarting | Keeps it enabled (enabling it if needed) and prints a warning. |
+| Stopping / Unknown | Leaves the boot state untouched and prints a warning. |
+
+`save` continues through the remaining services when one fails, then exits non-zero
+if any service reported an error.
+
 ### Everyday operations
 
 ```sh
-rustpm info myapp                       # full detail for one service
+rustpm info myapp                       # full detail; env values are masked by default
+rustpm info myapp --show-env            # reveal environment values
 rustpm restart myapp                    # or: rustpm restart all
 sudo rustpm stop myapp                  # id and `all` work everywhere
 sudo rustpm reload myapp                # graceful SIGHUP reload
 sudo rustpm disable myapp               # keep it out of the boot sequence
+sudo rustpm save                        # re-sync boot state with running state
 sudo rustpm delete myapp                # stop, disable, and remove it
+rustpm check update                     # read-only update check
+sudo rustpm update latest               # self-update (or a specific version)
 rustpm completions bash > /etc/bash_completion.d/rustpm
 ```
 
-`list`, `logs`, `info`, and `monit` run without sudo. Reading journald usually
-requires membership in the `systemd-journal` group and a fresh login.
+`list`, `logs`, `info`, `monit`, and `check update` run without sudo. Reading journald
+usually requires membership in the `systemd-journal` group and a fresh login.
+
+`info` masks every environment variable value as `********` by default in both text
+and `--json` output (from the unit and from the live process). Variable names stay
+visible; pass `--show-env` to display the real values.
 
 ## Commands
 
@@ -253,13 +338,16 @@ requires membership in the `systemd-journal` group and a fresh login.
 | `reload` | | Send SIGHUP to a service for a graceful reload. |
 | `enable` | | Enable a service at boot. |
 | `disable` | | Disable a service at boot. |
+| `save` | | Enable running services at boot, disable stopped ones, and warn about failed/stopping/unknown ones. |
 | `delete` | | Stop, disable, and remove a service and its metadata. |
 | `logs` | | Print or follow journald logs. |
 | `monit` | | Open the live terminal dashboard. |
 | `deploy` | | Deploy a new binary with health checks and rollback. |
 | `rollback` | | Restore the previous binary for a service. |
 | `doctor` | | Run operational checks across managed services. |
-| `info` | | Show detailed service information. |
+| `info` | | Show detailed service information (environment values masked unless `--show-env`). |
+| `check update` | | Show installed version, latest GitHub release, and update availability without changing anything. |
+| `update <version\|latest>` | | Download, checksum-verify, `--version`-check, and atomically install a release binary; keeps `.previous`; npm installs print `npm install -g rustpm@<version>`. |
 | `completions` | | Print shell completions for bash, zsh, or fish. |
 | `daemon` | | Run or install the background metrics agent. |
 
@@ -280,13 +368,17 @@ Most commands accept either a service name or the numeric ID shown by
 | `--no-color` | Disable colored output. |
 
 Advanced environment overrides: `RUSTPM_CONFIG_DIR`, `RUSTPM_UNIT_DIR`,
-`RUSTPM_STATE_DIR`, and `RUSTPM_SYSTEMCTL`.
+`RUSTPM_STATE_DIR`, `RUSTPM_SYSTEMCTL`, `RUSTPM_UPDATE_API_BASE`, and
+`RUSTPM_UPDATE_REPO`. `GITHUB_TOKEN` is used for GitHub API release lookups when set
+(optional; helps avoid anonymous API rate limits). The two update overrides are
+primarily for tests with a fake release server.
 
 ### Command options
 
 | Option | Command | Purpose |
 | --- | --- | --- |
-| `--name`, `--bin`, `--port`, `--user`, `--env-file` | `init` | Service settings; prompted when omitted. |
+| `--name`, `--bin`, `--port`, `--user`, `--env-file` | `init` | Service settings; prompted when omitted. `--port` is optional and has no default. |
+| `--health-type http\|tcp\|none` | `init`, `start --name` | Choose the health check: HTTP (default with a port), TCP connect, or disabled. HTTP/TCP require a port. |
 | `--health-path` | `init` | HTTP readiness path. |
 | `--memory-max`, `--cpu-quota` | `init` | systemd resource limits, e.g. `512M`, `100%`. |
 | `--no-hardening` | `init` | Omit systemd hardening directives. |
@@ -305,6 +397,7 @@ Advanced environment overrides: `RUSTPM_CONFIG_DIR`, `RUSTPM_UNIT_DIR`,
 | `--verify` | `deploy` | Run the new binary's `--version` before installing. |
 | `--health-timeout SECS` | `deploy` | Override the configured readiness timeout. |
 | `--no-health` | `rollback` | Skip the post-rollback health check. |
+| `--show-env` | `info` | Reveal environment variable values instead of masking all values. |
 | `--yes`, `-y` | `delete` | Skip the confirmation prompt. |
 | `--install` | `daemon` | Install, enable, and start `rustpm-agent.service`. |
 | `--interval SECS` | `daemon` | Metrics sampling interval. |
@@ -322,11 +415,12 @@ bin = "/opt/myapp/myapp"
 install_dir = "/opt/myapp"      # binary's directory, for atomic deploys
 env_file = "/opt/myapp/.env"    # keep secrets here (chmod 600)
 user = "ec2-user"
-port = 3000
+port = 3000                     # optional; no default
 
 [health]
-path = "/health"
-expected_status = 200
+type = "http"                   # "http" (default with a port), "tcp", or "none"
+path = "/health"                # HTTP only
+expected_status = 200           # HTTP only
 timeout_secs = 30
 interval_ms = 500
 
@@ -338,6 +432,13 @@ cpu_quota = "100%"
 verify_args = ["--version"]     # optional; trusted binaries only
 ```
 
+`port` is optional. When omitted, the service has no port, no probe is ever sent,
+and the effective health type is `none`. `http` and `tcp` require an explicit port;
+`tcp` checks a TCP connection instead of an HTTP request, and `none` disables
+probing (services without a probe still use a 10-second stability window on
+start/deploy/rollback). Existing metadata files are not rewritten or migrated: a
+missing `port` stays missing and existing ports are unchanged.
+
 Global defaults live in `/etc/rustpm/config.toml`:
 
 ```toml
@@ -345,7 +446,14 @@ default_user = "ec2-user"
 hardening = true
 health_path = "/health"
 health_timeout_secs = 30
+start_limit_interval_secs = 60  # systemd StartLimitIntervalSec; must be > 0
+start_limit_burst = 5           # systemd StartLimitBurst; must be > 0
 ```
+
+`start_limit_interval_secs` and `start_limit_burst` are written to new or
+regenerated units as `StartLimitIntervalSec=` and `StartLimitBurst=` in `[Unit]`.
+A service that exceeds the burst within the interval enters systemd's `failed`
+state and is shown as `errored` by `rustpm`.
 
 Notes:
 
@@ -357,6 +465,8 @@ Notes:
   live binary.
 - Unit-affecting changes require regenerating the unit. Health and deploy settings
   are read at command time.
+- `rustpm info` masks all environment values as `********` by default; pass
+  `--show-env` to reveal them.
 
 ## Terminal dashboard
 
