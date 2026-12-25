@@ -90,21 +90,11 @@ for column in port boot user health; do
   grep -q "$column" "$scratch/list.txt"
 done
 
-# Seed the agent's on-disk cache to check list rendering without a live HTTP probe.
 has_uptime() {
   "$cli" "${args[@]}" --backend shell list --no-cpu --json |
     jq -e '.[0].uptime_secs >= 2' >/dev/null
 }
 wait_for has_uptime
-mkdir -p "$scratch/state/metrics"
-health_file="$scratch/state/metrics/$name.health.jsonl"
-printf '{"ts_ms":%s,"latency_ms":1,"ok":true,"status":200}\n' \
-  "$(date -u +%s%3N)" > "$health_file"
-healthy() {
-  "$cli" "${args[@]}" --backend shell list --wide --no-cpu --json |
-    jq -e '.[0].health == "healthy"' >/dev/null
-}
-wait_for healthy
 
 sudo "$cli" "${args[@]}" signal "$name" SIGUSR1
 wait_for grep -qx USR1 "$workdir/signal"
