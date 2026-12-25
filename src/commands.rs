@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::analysis::{Runner, ServiceContext, Severity};
 use crate::cli::{
-    BackendChoice, Cli, Command, DaemonArgs, DeleteArgs, DeployArgs, InfoArgs, InitArgs, ListArgs,
-    LogsArgs, NameArgs, RollbackArgs, Shell, TargetArgs,
+    BackendChoice, CheckArgs, Cli, Command, DaemonArgs, DeleteArgs, DeployArgs, InfoArgs, InitArgs,
+    ListArgs, LogsArgs, NameArgs, RollbackArgs, Shell, TargetArgs, UpdateArgs,
 };
 use crate::config::{self, HealthConfig, Paths, ServiceConfig};
 use crate::deploy::{self, DeployOptions};
@@ -197,6 +197,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             print_completions(args.shell);
             Ok(())
         }
+        Command::Check(args) => cmd_check(args, json).await,
+        Command::Update(args) => cmd_update(&paths, args, &systemctl, color, json).await,
         Command::Daemon(args) => {
             if args.install {
                 ensure_privileges(&paths, env_no_sudo(), "daemon --install")?;
@@ -1472,6 +1474,125 @@ async fn cmd_daemon_install(
     Ok(())
 }
 
+async fn cmd_check(args: CheckArgs, json: bool) -> Result<()> {
+    match args.command {
+        crate::cli::CheckCommand::Update => {
+            let installed = crate::update::Version::parse(env!("CARGO_PKG_VERSION"))?;
+            let endpoints = crate::update::UpdateEndpoints::github();
+            let check = crate::update::check_update(&installed, &endpoints).await?;
+            if json {
+                let value = serde_json::json!({
+                    "installed": check.installed.to_string(),
+                    "latest": check.latest_tag,
+                    "latest_version": check.latest.to_string(),
+                    "update_available": check.update_available,
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("installed: {}", check.installed);
+                println!("latest:    {}", check.latest_tag);
+                if check.update_available {
+                    println!(
+                        "status:    update available (run: sudo rustpm update {})",
+                        check.latest
+                    );
+                } else {
+                    println!("status:    up to date");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_update(
+    paths: &Paths,
+    args: UpdateArgs,
+    systemctl: &str,
+    color: bool,
+    json: bool,
+) -> Result<()> {
+    let installed = crate::update::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let current_exe =
+        std::env::current_exe().context("failed to locate the current rustpm executable")?;
+    let endpoints = crate::update::UpdateEndpoints::github();
+    let outcome = crate::update::update(crate::update::UpdateRequest {
+        target: &args.version,
+        installed: &installed,
+        current_exe: &current_exe,
+        arch: std::env::consts::ARCH,
+        endpoints: &endpoints,
+    })
+    .await?;
+
+    let replaced = matches!(
+        outcome.status,
+        crate::update::UpdateStatus::Updated | crate::update::UpdateStatus::Downgraded
+    );
+    let agent_restarted = if replaced {
+        restart_agent_if_installed(paths, systemctl).await
+    } else {
+        false
+    };
+
+    if json {
+        let status = match outcome.status {
+            crate::update::UpdateStatus::AlreadyUpToDate => "already_up_to_date",
+            crate::update::UpdateStatus::Updated => "updated",
+            crate::update::UpdateStatus::Downgraded => "downgraded",
+            crate::update::UpdateStatus::NpmManaged => "npm_managed",
+        };
+        let value = serde_json::json!({
+            "status": status,
+            "installed": outcome.installed.to_string(),
+            "target": outcome.target.to_string(),
+            "message": outcome.message,
+            "backup": outcome.backup.as_ref().map(|path| path.display().to_string()),
+            "npm_command": outcome.npm_command,
+            "agent_restarted": agent_restarted,
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+
+    if let Some(command) = &outcome.npm_command {
+        println!("{command}");
+    } else if color && replaced {
+        println!("{}", outcome.message.green().bold());
+    } else {
+        println!("{}", outcome.message);
+    }
+    if agent_restarted {
+        println!("restarted rustpm-agent.service");
+    }
+    Ok(())
+}
+
+async fn restart_agent_if_installed(paths: &Paths, systemctl: &str) -> bool {
+    if !paths.unit_file("agent").exists() {
+        return false;
+    }
+    match tokio::process::Command::new(systemctl)
+        .args(["restart", "rustpm-agent.service"])
+        .status()
+        .await
+    {
+        Ok(status) if status.success() => true,
+        Ok(status) => {
+            eprintln!(
+                "warning: rustpm was updated, but restarting rustpm-agent.service failed ({status})"
+            );
+            false
+        }
+        Err(err) => {
+            eprintln!(
+                "warning: rustpm was updated, but could not run {systemctl} to restart rustpm-agent.service: {err}"
+            );
+            false
+        }
+    }
+}
+
 fn print_completions(shell: Shell) {
     match shell {
         Shell::Bash => print!("{}", BASH_COMPLETIONS),
@@ -1497,6 +1618,12 @@ _rustpm() {
             ;;
         completions)
             COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") )
+            ;;
+        check)
+            COMPREPLY=( $(compgen -W "update" -- "$cur") )
+            ;;
+        update)
+            COMPREPLY=( $(compgen -W "latest" -- "$cur") )
             ;;
     esac
     return 0
@@ -1526,6 +1653,8 @@ _rustpm() {
     'rollback:Restore the previous binary'
     'doctor:Run operational checks'
     'info:Show service details'
+    'check:Check for updates'
+    'update:Update the rustpm binary'
     'completions:Generate shell completions'
     'daemon:Run the metrics agent'
   )
@@ -1538,6 +1667,8 @@ _rustpm() {
       case "$words[1]" in
         completions) _values 'shell' bash zsh fish ;;
         logs|start|stop|restart|reload) _values 'service' all ;;
+        check) _values 'check' update ;;
+        update) _values 'version' latest ;;
       esac
       ;;
   esac
@@ -1570,6 +1701,10 @@ complete -c rustpm -n '__fish_use_subcommand' -a info -d 'Show details'
 complete -c rustpm -n '__fish_use_subcommand' -a completions -d 'Shell completions'
 complete -c rustpm -n '__fish_use_subcommand' -a daemon -d 'Run metrics agent'
 complete -c rustpm -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
+complete -c rustpm -n '__fish_use_subcommand' -a check -d 'Check for updates'
+complete -c rustpm -n '__fish_seen_subcommand_from check' -a update -d 'Check latest release'
+complete -c rustpm -n '__fish_use_subcommand' -a update -d 'Update the rustpm binary'
+complete -c rustpm -n '__fish_seen_subcommand_from update' -a latest -d 'Latest release'
 "#;
 
 #[cfg(test)]
@@ -1596,5 +1731,44 @@ mod tests {
         assert!(!json.contains("secret"));
         assert!(!json.contains("production"));
         assert_eq!(env["DATABASE_URL"], "postgres://user:secret@db/prod");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_agent_runs_only_when_agent_unit_is_installed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "rustpm-agent-restart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = Paths::for_root(&root);
+        fs::create_dir_all(&paths.unit_dir).unwrap();
+        let log = root.join("systemctl.log");
+        let script = root.join("systemctl");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let systemctl = script.to_str().unwrap();
+
+        // Without the agent unit installed, no systemctl command is run.
+        assert!(!restart_agent_if_installed(&paths, systemctl).await);
+        assert!(!log.exists());
+
+        // With the agent unit installed, only rustpm-agent.service is restarted.
+        fs::write(paths.unit_file("agent"), "").unwrap();
+        assert!(restart_agent_if_installed(&paths, systemctl).await);
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "restart rustpm-agent.service\n"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

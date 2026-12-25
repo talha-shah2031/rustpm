@@ -9,6 +9,9 @@ Examples:
   rustpm restart myapp
   rustpm deploy myapp --bin ./target/release/myapp
   rustpm monit
+  rustpm check update
+  sudo rustpm update latest
+  rustpm save
   sudo rustpm doctor";
 
 #[derive(Debug, Parser)]
@@ -128,6 +131,21 @@ pub enum Command {
 
     /// Print shell completions.
     Completions(CompletionsArgs),
+
+    /// Check whether a newer GitHub release is available (read-only; no root needed).
+    Check(CheckArgs),
+
+    /// Update the rustpm binary from a GitHub release.
+    ///
+    /// Accepts a version such as 0.1.4 or v0.1.4, or "latest". The binary for
+    /// the current architecture is downloaded, verified against the published
+    /// .sha256 checksum, checked with --version, atomically replaced, and the
+    /// previous binary is kept as <binary>.previous. npm-managed installs are
+    /// never overwritten; the equivalent npm install command is printed
+    /// instead. rustpm-agent.service is restarted when installed; managed
+    /// services are never restarted. Run with sudo when the current binary is
+    /// not writable by your user.
+    Update(UpdateArgs),
 
     /// Run the background metrics agent (used by rustpm-agent.service).
     Daemon(DaemonArgs),
@@ -349,6 +367,24 @@ pub struct CompletionsArgs {
     /// Shell to generate completions for.
     #[arg(value_enum)]
     pub shell: Shell,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    #[command(subcommand)]
+    pub command: CheckCommand,
+}
+
+#[derive(Clone, Copy, Debug, Subcommand)]
+pub enum CheckCommand {
+    /// Show installed version, latest GitHub release, and update availability.
+    Update,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Release version (for example 0.1.4 or v0.1.4) or "latest".
+    pub version: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]

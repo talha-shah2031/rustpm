@@ -11,5 +11,6 @@ pub mod restarts;
 pub mod save;
 pub mod systemd;
 pub mod ui;
+pub mod update;
 
 pub use commands::{exit_code, run};
