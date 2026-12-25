@@ -122,8 +122,29 @@ pub struct ServiceConfig {
     pub deploy: DeployConfig,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum HealthKind {
+    #[default]
+    Http,
+    Tcp,
+    None,
+}
+
+impl HealthKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Tcp => "tcp",
+            Self::None => "none",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HealthConfig {
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<HealthKind>,
     #[serde(default = "default_health_path")]
     pub path: String,
     #[serde(default = "default_expected_status")]
@@ -145,6 +166,7 @@ fn default_health_interval() -> u64 {
 impl Default for HealthConfig {
     fn default() -> Self {
         Self {
+            kind: None,
             path: default_health_path(),
             expected_status: default_expected_status(),
             timeout_secs: default_health_timeout(),
@@ -180,9 +202,25 @@ impl ServiceConfig {
         }
     }
 
+    pub fn health_kind(&self) -> HealthKind {
+        match self.health.kind {
+            Some(kind) => kind,
+            None if self.port.is_some() => HealthKind::Http,
+            None => HealthKind::None,
+        }
+    }
+
+    pub fn health_check_enabled(&self) -> bool {
+        self.port.is_some() && self.health_kind() != HealthKind::None
+    }
+
     pub fn health_url(&self) -> Option<String> {
-        self.port
-            .map(|port| format!("http://127.0.0.1:{}{}", port, self.health.path))
+        (self.health_kind() == HealthKind::Http)
+            .then(|| {
+                self.port
+                    .map(|port| format!("http://127.0.0.1:{}{}", port, self.health.path))
+            })
+            .flatten()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -241,6 +279,15 @@ impl ServiceConfig {
         }
         if self.port == Some(0) {
             bail!("port must be between 1 and 65535");
+        }
+        match (self.health.kind, self.port) {
+            (Some(HealthKind::Http), None) => {
+                bail!("health.type = \"http\" requires a port");
+            }
+            (Some(HealthKind::Tcp), None) => {
+                bail!("health.type = \"tcp\" requires an explicit port");
+            }
+            _ => {}
         }
         if self.health.path.is_empty() || !self.health.path.starts_with('/') {
             bail!("health.path must start with '/'");
@@ -563,6 +610,64 @@ mod tests {
         let parsed: ServiceConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.port, None);
         assert_eq!(parsed.health_url(), None);
+    }
+
+    #[test]
+    fn parses_health_types_and_requires_port_for_active_probes() {
+        let dir = std::path::absolute(std::env::temp_dir().join("rustpm-health-test")).unwrap();
+        let base = format!(
+            "name = \"myapp\"\nbin = {:?}\n",
+            dir.join("myapp").to_string_lossy()
+        );
+        let mut default_without_port: ServiceConfig = toml::from_str(&base).unwrap();
+        default_without_port.install_dir = dir.clone();
+        assert_eq!(default_without_port.health_kind(), HealthKind::None);
+        assert!(!default_without_port.health_check_enabled());
+        assert!(default_without_port.validate().is_ok());
+
+        let mut tcp_without_port: ServiceConfig =
+            toml::from_str(&format!("{base}\n[health]\ntype = \"tcp\"\n")).unwrap();
+        tcp_without_port.install_dir = dir.clone();
+        assert!(tcp_without_port
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("requires an explicit port"));
+
+        let mut http_without_port: ServiceConfig =
+            toml::from_str(&format!("{base}\n[health]\ntype = \"http\"\n")).unwrap();
+        http_without_port.install_dir = dir.clone();
+        assert!(http_without_port
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("requires a port"));
+
+        let mut none_with_port: ServiceConfig =
+            toml::from_str(&format!("{base}port = 4100\n[health]\ntype = \"none\"\n")).unwrap();
+        none_with_port.install_dir = dir.clone();
+        assert_eq!(none_with_port.health_kind(), HealthKind::None);
+        assert!(!none_with_port.health_check_enabled());
+        assert_eq!(none_with_port.health_url(), None);
+        assert!(none_with_port.validate().is_ok());
+
+        let mut tcp_with_port: ServiceConfig =
+            toml::from_str(&format!("{base}port = 4100\n[health]\ntype = \"tcp\"\n")).unwrap();
+        tcp_with_port.install_dir = dir.clone();
+        assert_eq!(tcp_with_port.health_kind(), HealthKind::Tcp);
+        assert!(tcp_with_port.health_check_enabled());
+        assert_eq!(tcp_with_port.health_url(), None);
+        assert!(tcp_with_port.validate().is_ok());
+
+        let mut legacy_http: ServiceConfig =
+            toml::from_str(&format!("{base}port = 4100\n")).unwrap();
+        legacy_http.install_dir = dir;
+        assert_eq!(legacy_http.health_kind(), HealthKind::Http);
+        assert_eq!(
+            legacy_http.health_url().as_deref(),
+            Some("http://127.0.0.1:4100/health")
+        );
+        assert!(legacy_http.validate().is_ok());
     }
 
     #[test]

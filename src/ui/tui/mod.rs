@@ -126,7 +126,15 @@ async fn run_inner(
                 }
                 refresh(&mut app, paths, backend, &journal, &mut tracker).await;
                 if health_task.is_none() && app.tick.is_multiple_of(5) {
-                    let port = app.selected_service().and_then(|service| service.config.port);
+                    let port = app
+                        .selected_service()
+                        .and_then(|service| {
+                            service
+                                .config
+                                .health_check_enabled()
+                                .then_some(service.config.port)
+                                .flatten()
+                        });
                     if let (Some(service), Some(port)) = (
                         app.selected_service()
                             .filter(|service| service.status.main_pid.is_some()),

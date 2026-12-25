@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -115,7 +115,7 @@ pub async fn restart_and_check(
     let health_window = stability_window.unwrap_or(STABILITY_WITH_PROBE);
     let no_probe_window = stability_window.unwrap_or(STABILITY_WITHOUT_PROBE);
 
-    let Some(port) = config.port else {
+    if !config.health_check_enabled() {
         let stable = wait_stable(backend, &config.name, &online, no_probe_window).await?;
         return Ok((
             HealthResult {
@@ -128,7 +128,8 @@ pub async fn restart_and_check(
             },
             stable.main_pid,
         ));
-    };
+    }
+    let port = config.port.context("health check enabled without a port")?;
 
     let timeout = Duration::from_secs(health_timeout.unwrap_or(config.health.timeout_secs));
     let health = wait_healthy(probe, &config.health, port, timeout, || async {
@@ -145,9 +146,17 @@ pub async fn restart_and_check(
         }
         Ok(status.state() == ServiceState::Online)
     })
-    .await?;
+    .await
+    .map_err(|err| anyhow!("{err:#}\n{}", health_type_hint(config)))?;
     let stable = wait_stable(backend, &config.name, &online, health_window).await?;
     Ok((health, stable.main_pid))
+}
+
+fn health_type_hint(config: &ServiceConfig) -> String {
+    format!(
+        "hint: if '{}' is not an HTTP service, edit /etc/rustpm/{}.toml and add under [health]:\n  type = \"none\"\n(health settings are read at command time; no unit regeneration is needed.)",
+        config.name, config.name
+    )
 }
 
 async fn rollback_after_failed_deploy(
@@ -211,7 +220,7 @@ pub async fn rollback_with_options(
     ensure_regular_executable(&previous)?;
     atomic_copy(&previous, &restore, current)?;
 
-    let (health, new_pid) = if check_health && config.port.is_some() {
+    let (health, new_pid) = if check_health && config.health_check_enabled() {
         restart_and_check(backend, probe, config, None, stability_window)
             .await
             .map_err(|err| {

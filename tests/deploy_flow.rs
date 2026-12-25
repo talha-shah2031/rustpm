@@ -1,5 +1,5 @@
 use anyhow::Result;
-use rustpm::config::{DeployConfig, HealthConfig, LimitsConfig, ServiceConfig};
+use rustpm::config::{DeployConfig, HealthConfig, HealthKind, LimitsConfig, ServiceConfig};
 use rustpm::deploy::{self, DeployOptions};
 use rustpm::error::ExitError;
 use rustpm::health::{BoxFuture, HealthProbe, HealthResult};
@@ -349,5 +349,45 @@ async fn no_port_deploy_and_rollback_never_probe_and_use_stability_check() {
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(report.health.describe().contains("stable for"));
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn health_type_none_uses_stability_without_probing_even_with_a_port() {
+    let root = temp_root("none-type");
+    let mut config = config(&root);
+    config.health.kind = Some(HealthKind::None);
+    write_executable(&config.bin, b"old");
+    let source = root.join("new-build");
+    write_executable(&source, b"new");
+    let backend = MockBackend::new(500);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = CountingProbe {
+        calls: calls.clone(),
+    };
+    let options = DeployOptions {
+        source_bin: source,
+        verify: false,
+        health_timeout: Some(1),
+        stability_window: Some(Duration::from_millis(20)),
+    };
+
+    let report = deploy::deploy(&backend, &probe, &config, &options)
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(report.health.describe().contains("stable for"));
+
+    write_executable(&config.install_dir().join("myapp.prev"), b"old");
+    deploy::rollback_with_options(
+        &backend,
+        &probe,
+        &config,
+        true,
+        Some(Duration::from_millis(20)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     fs::remove_dir_all(&root).unwrap();
 }

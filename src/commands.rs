@@ -57,6 +57,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                         name: Some(name),
                         bin: Some(bin),
                         port: args.port,
+                        health_type: args.health_type,
                         health_path: args.health_path,
                         user: args.user,
                         env_file: args.env_file,
@@ -332,6 +333,7 @@ async fn cmd_init(
         user: Some(user),
         port,
         health: HealthConfig {
+            kind: args.health_type,
             path: health_path,
             timeout_secs: global.health_timeout_secs,
             ..HealthConfig::default()
@@ -527,7 +529,7 @@ async fn cmd_list(
             )),
             _ => None,
         };
-        let health = if args.wide && config.port.is_some() {
+        let health = if args.wide && config.health_check_enabled() {
             cached_health(&store, &config.name, &status)
         } else {
             None
@@ -975,7 +977,9 @@ async fn cmd_doctor(
             ..config.health.clone()
         };
         let health = match (config.port, status.main_pid) {
-            (Some(port), Some(_)) => Some(probe.check(&health_config, port).await),
+            (Some(port), Some(_)) if config.health_check_enabled() => {
+                Some(probe.check(&health_config, port).await)
+            }
             _ => None,
         };
         let unit_path = paths.unit_file(&config.name);
@@ -1079,8 +1083,10 @@ async fn cmd_info(
         ..config.health.clone()
     };
     let health = match config.port {
-        Some(port) => Some(probe.check(&health_config, port).await),
-        None => None,
+        Some(port) if config.health_check_enabled() => {
+            Some(probe.check(&health_config, port).await)
+        }
+        _ => None,
     };
 
     if json {
@@ -1096,6 +1102,7 @@ async fn cmd_info(
             "port": config.port,
             "health": {
                 "url": config.health_url(),
+                "kind": config.health_kind().label(),
                 "enabled": health.is_some(),
                 "ok": health.as_ref().map(|health| health.ok),
                 "status": health.as_ref().and_then(|health| health.status),
@@ -1143,12 +1150,19 @@ async fn cmd_info(
         "health url",
         config.health_url().unwrap_or_else(|| "-".to_string()),
     );
+    line("health type", config.health_kind().label().to_string());
     line(
         "health",
         match &health {
-            Some(health) if health.ok => format!("ok ({} ms)", health.latency_ms),
+            Some(health) if health.ok => {
+                if health.status.is_none() {
+                    health.describe()
+                } else {
+                    format!("ok ({} ms)", health.latency_ms)
+                }
+            }
             Some(health) => health.describe(),
-            None => "disabled (no port)".to_string(),
+            None => "disabled".to_string(),
         },
     );
     line("last exit", format_last_exit(&status));
@@ -1341,7 +1355,7 @@ async fn cmd_daemon(
                     )
                     .context("failed to persist metrics")?;
             }
-            if status.main_pid.is_none() || config.port.is_none() {
+            if status.main_pid.is_none() || !config.health_check_enabled() {
                 continue;
             }
             let Some(port) = config.port else { continue };

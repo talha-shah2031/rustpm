@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use crate::config::HealthConfig;
+use crate::config::{HealthConfig, HealthKind};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -57,35 +57,82 @@ impl Default for HttpHealthProbe {
 impl HealthProbe for HttpHealthProbe {
     fn check<'a>(&'a self, config: &'a HealthConfig, port: u16) -> BoxFuture<'a, HealthResult> {
         Box::pin(async move {
-            let url = health_url(port, &config.path);
-            let started = Instant::now();
-            let result = self
-                .client
-                .get(&url)
-                .timeout(Duration::from_secs(config.timeout_secs))
-                .send()
-                .await;
-            let latency_ms = started.elapsed().as_millis() as u64;
-            match result {
-                Ok(response) => {
-                    let status = response.status().as_u16();
-                    HealthResult {
-                        ok: status == config.expected_status,
-                        status: Some(status),
-                        latency_ms,
-                        error: None,
-                        note: None,
-                    }
-                }
-                Err(err) => HealthResult {
-                    ok: false,
-                    status: None,
-                    latency_ms,
-                    error: Some(short_error(&err.to_string())),
-                    note: None,
+            match config.kind.unwrap_or(HealthKind::Http) {
+                HealthKind::Http => self.check_http(config, port).await,
+                HealthKind::Tcp => self.check_tcp(config, port).await,
+                HealthKind::None => HealthResult {
+                    ok: true,
+                    note: Some("health check disabled".to_string()),
+                    ..HealthResult::default()
                 },
             }
         })
+    }
+}
+
+impl HttpHealthProbe {
+    async fn check_http(&self, config: &HealthConfig, port: u16) -> HealthResult {
+        let url = health_url(port, &config.path);
+        let started = Instant::now();
+        let result = self
+            .client
+            .get(&url)
+            .timeout(Duration::from_secs(config.timeout_secs))
+            .send()
+            .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                HealthResult {
+                    ok: status == config.expected_status,
+                    status: Some(status),
+                    latency_ms,
+                    error: None,
+                    note: None,
+                }
+            }
+            Err(err) => HealthResult {
+                ok: false,
+                status: None,
+                latency_ms,
+                error: Some(short_error(&err.to_string())),
+                note: None,
+            },
+        }
+    }
+
+    async fn check_tcp(&self, config: &HealthConfig, port: u16) -> HealthResult {
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(config.timeout_secs),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match result {
+            Ok(Ok(_stream)) => HealthResult {
+                ok: true,
+                status: None,
+                latency_ms,
+                error: None,
+                note: Some(format!("tcp connect ok in {latency_ms} ms")),
+            },
+            Ok(Err(err)) => HealthResult {
+                ok: false,
+                status: None,
+                latency_ms,
+                error: Some(short_error(&err.to_string())),
+                note: None,
+            },
+            Err(_) => HealthResult {
+                ok: false,
+                status: None,
+                latency_ms,
+                error: Some(format!("timed out after {}s", config.timeout_secs)),
+                note: None,
+            },
+        }
     }
 }
 
@@ -156,5 +203,30 @@ mod tests {
         let short = short_error(&err);
         assert!(short.len() <= 163);
         assert!(short.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn tcp_probe_succeeds_and_reports_connection_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let probe = HttpHealthProbe::new().unwrap();
+        let config = HealthConfig {
+            kind: Some(HealthKind::Tcp),
+            timeout_secs: 1,
+            ..HealthConfig::default()
+        };
+        let result = probe.check(&config, port).await;
+        assert!(result.ok);
+        assert!(result.describe().contains("tcp connect ok"));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let failed = probe.check(&config, closed_port).await;
+        assert!(!failed.ok);
+        assert!(failed.describe().starts_with("failed:"));
     }
 }

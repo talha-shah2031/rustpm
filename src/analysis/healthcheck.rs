@@ -36,7 +36,7 @@ impl Check for HealthCheck {
                     ),
                 ));
             }
-        } else if ctx.status.main_pid.is_some() && ctx.config.port.is_some() {
+        } else if ctx.status.main_pid.is_some() && ctx.config.health_check_enabled() {
             findings.push(Finding::new(
                 Severity::Warn,
                 "health endpoint has not been sampled yet",

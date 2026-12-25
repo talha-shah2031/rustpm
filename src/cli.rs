@@ -164,6 +164,10 @@ pub struct InitArgs {
     #[arg(long)]
     pub install_dir: Option<PathBuf>,
 
+    /// Health check type: http, tcp, or none.
+    #[arg(long, value_enum)]
+    pub health_type: Option<crate::config::HealthKind>,
+
     /// HTTP health path.
     #[arg(long)]
     pub health_path: Option<String>,
@@ -216,6 +220,10 @@ pub struct StartArgs {
     /// Port used for HTTP health checks.
     #[arg(long, requires = "name", value_parser = clap::value_parser!(u16).range(1..))]
     pub port: Option<u16>,
+
+    /// Health check type for the new service: http, tcp, or none.
+    #[arg(long, requires = "name", value_enum)]
+    pub health_type: Option<crate::config::HealthKind>,
 
     /// HTTP readiness path for the new service.
     #[arg(long, requires = "name")]
