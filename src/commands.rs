@@ -19,6 +19,7 @@ use crate::health::{HealthProbe, HttpHealthProbe};
 use crate::logs::{format_timestamp_us, unit_names, Journal, JournalOptions, LogEntry, LogLevel};
 use crate::metrics::cgroup::{self, CgroupSample};
 use crate::metrics::store::{format_bytes, format_uptime, now_ms, HealthSample, MetricStore};
+use crate::restarts::{RestartStore, TrackedBackend};
 use crate::systemd::unit::generate_agent_unit;
 use crate::systemd::{
     create_backend, wait_until_online, wait_until_stopped, SystemdBackend, UnitStatus,
@@ -86,7 +87,7 @@ pub async fn run(cli: Cli) -> Result<()> {
         }
         Command::Pid(args) => {
             let service = config::resolve_one(&paths, &args.name)?;
-            let backend = create_backend(backend_choice, &systemctl).await?;
+            let backend = create_managed_backend(&paths, backend_choice, &systemctl).await?;
             let pid = backend
                 .status(&service.name)
                 .await?
@@ -171,7 +172,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                     "`rustpm monit` needs an interactive terminal; use `rustpm list` for scripts"
                 );
             }
-            let backend = create_backend(backend_choice, &systemctl).await?;
+            let backend = create_managed_backend(&paths, backend_choice, &systemctl).await?;
             let configs = config::load_all(&paths)?;
             let store = MetricStore::new(&paths.state_dir);
             tui::run(&paths, backend.as_ref(), configs, store).await
@@ -242,6 +243,18 @@ fn ensure_privileges(paths: &Paths, no_sudo: bool, action: &str) -> Result<()> {
 fn uses_system_paths(paths: &Paths) -> bool {
     paths.config_dir == Path::new("/etc/rustpm")
         && paths.unit_dir == Path::new("/etc/systemd/system")
+}
+
+async fn create_managed_backend(
+    paths: &Paths,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+) -> Result<Box<dyn SystemdBackend>> {
+    let backend = create_backend(backend_choice, systemctl).await?;
+    Ok(Box::new(TrackedBackend::new(
+        backend,
+        RestartStore::new(&paths.state_dir),
+    )))
 }
 
 #[cfg(target_os = "linux")]
@@ -362,7 +375,7 @@ async fn cmd_init(
         );
     }
 
-    let backend = create_backend(backend_choice, &paths.systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, &paths.systemctl).await?;
     let hardening = global.hardening && !args.no_hardening;
     let unit = crate::systemd::unit::generate_unit(&service, &global, hardening);
     let original_unit = read_existing(&unit_path)?;
@@ -501,7 +514,7 @@ async fn cmd_list(
         }
         return Ok(());
     }
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
 
     let mut statuses = Vec::with_capacity(configs.len());
     for config in &configs {
@@ -521,6 +534,7 @@ async fn cmd_list(
         Some(started.elapsed())
     };
     let store = MetricStore::new(&paths.state_dir);
+    let restart_store = RestartStore::new(&paths.state_dir);
     let mut rows = Vec::with_capacity(configs.len());
     for ((config, status), first) in configs.into_iter().zip(statuses).zip(first) {
         let second = elapsed.and_then(|_| cgroup::read_sample(&status));
@@ -536,11 +550,13 @@ async fn cmd_list(
         } else {
             None
         };
+        let restarts = restart_store.observe(&config.name, status.n_restarts);
         rows.push(ServiceRow {
             name: config.name,
             status,
             cpu_percent,
             memory_bytes: second.or(first).map_or(0, |sample| sample.memory_bytes),
+            restarts,
             health,
             port: config.port,
             user: config.user,
@@ -598,7 +614,7 @@ async fn cmd_lifecycle(
     color: bool,
 ) -> Result<()> {
     let configs = config::resolve_selector(paths, &args.target)?;
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     let probe = HttpHealthProbe::new()?;
     let mut failures = Vec::new();
 
@@ -672,7 +688,7 @@ async fn cmd_enable(
     color: bool,
 ) -> Result<()> {
     let config = config::resolve_one(paths, &args.name)?;
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     if enable {
         backend.enable(&config.name).await?;
     } else {
@@ -712,7 +728,7 @@ async fn cmd_delete(
 
     let _lock = lock_registry(paths)?;
     config::load_service(paths, &config.name)?;
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     let unit = paths.unit_file(&config.name);
     if unit.exists() || backend.status(&config.name).await?.load_state != "not-found" {
         backend.stop(&config.name).await?;
@@ -728,6 +744,7 @@ async fn cmd_delete(
         fs::remove_file(&metadata)
             .with_context(|| format!("failed to remove {}", metadata.display()))?;
     }
+    RestartStore::new(&paths.state_dir).clear(&config.name);
 
     if color {
         println!(
@@ -834,7 +851,7 @@ async fn cmd_deploy(
     color: bool,
 ) -> Result<()> {
     let config = config::resolve_one(paths, &args.name)?;
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     let probe = HttpHealthProbe::new()?;
     let before = backend.status(&config.name).await?;
     if color {
@@ -889,7 +906,7 @@ async fn cmd_rollback(
     color: bool,
 ) -> Result<()> {
     let config = config::resolve_one(paths, &args.name)?;
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     let probe = HttpHealthProbe::new()?;
     let report = deploy::rollback(backend.as_ref(), &probe, &config, !args.no_health).await?;
     if color {
@@ -930,7 +947,7 @@ async fn cmd_doctor(
         }
         return Ok(());
     }
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     let journal = Journal::new();
     let probe = HttpHealthProbe::new()?;
     let store = MetricStore::new(&paths.state_dir);
@@ -1060,8 +1077,10 @@ async fn cmd_info(
     json: bool,
 ) -> Result<()> {
     let config = config::resolve_one(paths, &args.name)?;
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     let status = backend.status(&config.name).await?;
+    let total_restarts =
+        RestartStore::new(&paths.state_dir).observe(&config.name, status.n_restarts);
     let cgroup = cgroup::read_sample(&status);
     let store = MetricStore::new(&paths.state_dir);
     let samples = store.load_samples(&config.name, Duration::from_secs(3600));
@@ -1091,7 +1110,7 @@ async fn cmd_info(
             "status": status.state().label(),
             "pid": status.main_pid,
             "uptime_secs": status.uptime_secs(),
-            "restarts": status.n_restarts,
+            "restarts": total_restarts,
             "unit": unit_path,
             "bin": config.bin,
             "install_dir": config.install_dir(),
@@ -1131,7 +1150,7 @@ async fn cmd_info(
             .unwrap_or_else(|| "-".to_string()),
     );
     line("uptime", format_uptime(status.uptime_secs()));
-    line("restarts", status.n_restarts.to_string());
+    line("restarts", total_restarts.to_string());
     line("unit", unit_path.display().to_string());
     line("binary", config.bin.display().to_string());
     line("install dir", config.install_dir().display().to_string());
@@ -1287,7 +1306,7 @@ async fn cmd_daemon(
     backend_choice: BackendChoice,
     systemctl: &str,
 ) -> Result<()> {
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     let probe = HttpHealthProbe::new()?;
     let store = MetricStore::new(&paths.state_dir);
     let mut tracker = cgroup::CpuTracker::default();
@@ -1388,7 +1407,7 @@ async fn cmd_daemon_install(
     let unit = generate_agent_unit(&exe, &paths.state_dir, interval);
     let unit_path = paths.unit_file("agent");
     write_unit_file(&unit_path, &unit)?;
-    let backend = create_backend(backend_choice, systemctl).await?;
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
     backend.daemon_reload().await?;
     backend.enable("agent").await?;
     let status = backend.status("agent").await?;

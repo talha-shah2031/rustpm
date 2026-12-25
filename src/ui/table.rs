@@ -16,6 +16,8 @@ pub struct ServiceRow {
     pub status: UnitStatus,
     pub cpu_percent: Option<f64>,
     pub memory_bytes: u64,
+    /// Lifetime restart total maintained by rustpm.
+    pub restarts: u64,
     pub health: Option<&'static str>,
     pub port: Option<u16>,
     pub user: Option<String>,
@@ -38,7 +40,7 @@ struct JsonRow<'a> {
     name: &'a str,
     status: &'a str,
     uptime_secs: u64,
-    restarts: u32,
+    restarts: u64,
     cpu_percent: Option<f64>,
     memory_bytes: u64,
     pid: Option<u32>,
@@ -161,7 +163,7 @@ fn cpu_cell(cpu_percent: Option<f64>, color: bool) -> Cell {
 }
 
 fn build_row(id: usize, row: &ServiceRow, color: bool, wide: bool) -> Vec<Cell> {
-    let restarts = row.status.n_restarts;
+    let restarts = row.restarts;
     let mut cells = vec![
         right_cell(id.to_string(), color, Some(Color::DarkGrey), false),
         {
@@ -287,7 +289,7 @@ pub fn json_rows(rows: &[ServiceRow], wide: bool) -> serde_json::Value {
             name: &row.name,
             status: row.state().label(),
             uptime_secs: row.uptime_secs(),
-            restarts: row.status.n_restarts,
+            restarts: row.restarts,
             cpu_percent: row.cpu_percent.map(|cpu| (cpu * 10.0).round() / 10.0),
             memory_bytes: row.memory_bytes,
             pid: row.status.main_pid,
@@ -348,6 +350,7 @@ mod tests {
             },
             cpu_percent: Some(1.2),
             memory_bytes: 48 * 1024 * 1024,
+            restarts: 3,
             health: None,
             port: Some(3000),
             user: None,
@@ -370,6 +373,7 @@ mod tests {
                     n_restarts: 7,
                     ..row().status
                 },
+                restarts: 7,
                 cpu_percent: Some(91.5),
                 memory_bytes: 43 * 1024 * 1024,
                 ..row()

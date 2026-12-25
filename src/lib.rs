@@ -7,6 +7,7 @@ pub mod error;
 pub mod health;
 pub mod logs;
 pub mod metrics;
+pub mod restarts;
 pub mod systemd;
 pub mod ui;
 

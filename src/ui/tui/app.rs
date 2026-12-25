@@ -19,6 +19,7 @@ use crate::systemd::{ServiceState, UnitStatus};
 pub struct ServiceUi {
     pub config: ServiceConfig,
     pub status: UnitStatus,
+    pub restarts: u64,
     pub cpu_percent: Option<f64>,
     pub memory_bytes: u64,
     pub cpu_history: RingBuffer<u64>,
@@ -44,6 +45,7 @@ impl ServiceUi {
         Self {
             config,
             status,
+            restarts: 0,
             cpu_percent: None,
             memory_bytes: 0,
             cpu_history: RingBuffer::new(300),
@@ -64,10 +66,12 @@ impl ServiceUi {
     fn apply(
         &mut self,
         status: UnitStatus,
+        restarts: u64,
         sample: Option<&CgroupSample>,
         cpu_percent: Option<f64>,
     ) {
         self.status = status;
+        self.restarts = restarts;
         self.cgroup = sample.cloned();
         self.memory_bytes = sample.map_or(0, |sample| sample.memory_bytes);
         self.cpu_percent = cpu_percent;
@@ -149,11 +153,12 @@ impl App {
         &mut self,
         index: usize,
         status: UnitStatus,
+        restarts: u64,
         sample: Option<&CgroupSample>,
         cpu_percent: Option<f64>,
     ) {
         if let Some(service) = self.services.get_mut(index) {
-            service.apply(status, sample, cpu_percent);
+            service.apply(status, restarts, sample, cpu_percent);
         }
     }
 
@@ -505,7 +510,7 @@ impl App {
                 "restarts",
                 format!(
                     "{} · {}",
-                    status.n_restarts,
+                    service.restarts,
                     service
                         .config
                         .port

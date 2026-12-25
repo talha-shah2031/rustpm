@@ -195,7 +195,9 @@ async fn refresh(
                 let cpu = sample
                     .as_ref()
                     .and_then(|sample| tracker.observe(&name, sample, now));
-                app.apply_status(index, status, sample.as_ref(), cpu);
+                let restarts = crate::restarts::RestartStore::new(&paths.state_dir)
+                    .observe(&name, status.n_restarts);
+                app.apply_status(index, status, restarts, sample.as_ref(), cpu);
             }
             Err(err) => app.message(format!("{name}: {err:#}")),
         }
