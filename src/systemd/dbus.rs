@@ -196,7 +196,7 @@ mod imp {
                     }
                 }
                 result
-                    .map(|_: ()| ())
+                    .map(|_| ())
                     .with_context(|| format!("systemd reset-failed {unit} failed"))
             })
         }
