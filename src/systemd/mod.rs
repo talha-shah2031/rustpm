@@ -107,6 +107,7 @@ pub trait SystemdBackend: Send + Sync {
     fn start<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
     fn stop<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
     fn restart<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
+    fn reset_failed<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
     fn reload<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
     fn enable<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
     fn disable<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>>;
@@ -150,9 +151,27 @@ pub async fn wait_until_online(
     name: &str,
     timeout: Duration,
 ) -> Result<UnitStatus> {
+    wait_until_online_checked(backend, name, timeout, 0).await
+}
+
+/// Wait until a unit is online without accepting an automatic restart.
+pub async fn wait_until_online_checked(
+    backend: &dyn SystemdBackend,
+    name: &str,
+    timeout: Duration,
+    baseline_restarts: u32,
+) -> Result<UnitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         let status = backend.status(name).await?;
+        if status.n_restarts > baseline_restarts {
+            bail!(
+                "unit {} restarted unexpectedly while starting (NRestarts increased from {} to {})",
+                status.unit,
+                baseline_restarts,
+                status.n_restarts
+            );
+        }
         match status.state() {
             ServiceState::Online => return Ok(status),
             ServiceState::Errored => {
@@ -175,6 +194,56 @@ pub async fn wait_until_online(
                 status.active_state,
                 status.sub_state
             );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Require a service to stay online with the same PID and no new restarts.
+pub async fn wait_stable(
+    backend: &dyn SystemdBackend,
+    name: &str,
+    baseline: &UnitStatus,
+    window: Duration,
+) -> Result<UnitStatus> {
+    let deadline = Instant::now() + window;
+    loop {
+        let status = backend.status(name).await?;
+        if status.n_restarts > baseline.n_restarts {
+            bail!(
+                "unit {} restarted during the {}s stability window (NRestarts increased from {} to {})",
+                status.unit,
+                window.as_secs(),
+                baseline.n_restarts,
+                status.n_restarts
+            );
+        }
+        if status.state() != ServiceState::Online {
+            bail!(
+                "unit {} left the online state during the {}s stability window (now {}/{})",
+                status.unit,
+                window.as_secs(),
+                status.active_state,
+                status.sub_state
+            );
+        }
+        if status.main_pid != baseline.main_pid {
+            bail!(
+                "unit {} changed PID during the {}s stability window ({} -> {})",
+                status.unit,
+                window.as_secs(),
+                baseline
+                    .main_pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                status
+                    .main_pid
+                    .map(|pid| pid.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            );
+        }
+        if Instant::now() >= deadline {
+            return Ok(status);
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

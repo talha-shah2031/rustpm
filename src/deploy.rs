@@ -6,13 +6,18 @@ use std::time::{Duration, Instant};
 use crate::config::ServiceConfig;
 use crate::error::ExitError;
 use crate::health::{wait_healthy, HealthProbe, HealthResult};
-use crate::systemd::{wait_until_online, ServiceState, SystemdBackend};
+use crate::systemd::{wait_stable, wait_until_online_checked, ServiceState, SystemdBackend};
+
+pub const STABILITY_WITH_PROBE: Duration = Duration::from_secs(3);
+pub const STABILITY_WITHOUT_PROBE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct DeployOptions {
     pub source_bin: PathBuf,
     pub verify: bool,
     pub health_timeout: Option<u64>,
+    /// Test-only override for post-restart stability windows.
+    pub stability_window: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -57,7 +62,14 @@ pub async fn deploy(
 
     install_new_binary(&source, &current, &new_path, &previous)?;
 
-    let result = restart_and_check(backend, probe, config, options.health_timeout).await;
+    let result = restart_and_check(
+        backend,
+        probe,
+        config,
+        options.health_timeout,
+        options.stability_window,
+    )
+    .await;
     match result {
         Ok((health, after)) => Ok(DeployReport {
             old_pid,
@@ -67,7 +79,14 @@ pub async fn deploy(
             previous_bin: previous,
         }),
         Err(deploy_error) => {
-            let rollback = rollback_after_failed_deploy(backend, probe, config, &previous).await;
+            let rollback = rollback_after_failed_deploy(
+                backend,
+                probe,
+                config,
+                &previous,
+                options.stability_window,
+            )
+            .await;
             let message = match rollback {
                 Ok(()) => format!(
                     "deploy failed: {deploy_error:#}; rolled back to {}",
@@ -82,28 +101,53 @@ pub async fn deploy(
     }
 }
 
-async fn restart_and_check(
+pub async fn restart_and_check(
     backend: &dyn SystemdBackend,
     probe: &dyn HealthProbe,
     config: &ServiceConfig,
     health_timeout: Option<u64>,
+    stability_window: Option<Duration>,
 ) -> Result<(HealthResult, Option<u32>)> {
+    backend.reset_failed(&config.name).await?;
     backend.restart(&config.name).await?;
-    wait_until_online(backend, &config.name, Duration::from_secs(45)).await?;
+    let online =
+        wait_until_online_checked(backend, &config.name, Duration::from_secs(45), 0).await?;
+    let health_window = stability_window.unwrap_or(STABILITY_WITH_PROBE);
+    let no_probe_window = stability_window.unwrap_or(STABILITY_WITHOUT_PROBE);
+
+    let Some(port) = config.port else {
+        let stable = wait_stable(backend, &config.name, &online, no_probe_window).await?;
+        return Ok((
+            HealthResult {
+                ok: true,
+                note: Some(format!(
+                    "no health probe; stable for {}s",
+                    no_probe_window.as_secs()
+                )),
+                ..HealthResult::default()
+            },
+            stable.main_pid,
+        ));
+    };
+
     let timeout = Duration::from_secs(health_timeout.unwrap_or(config.health.timeout_secs));
-    let health = wait_healthy(probe, &config.health, config.port, timeout, || async {
+    let health = wait_healthy(probe, &config.health, port, timeout, || async {
         let status = backend.status(&config.name).await?;
+        if status.n_restarts > 0 {
+            bail!(
+                "unit {} restarted unexpectedly (NRestarts {})",
+                status.unit,
+                status.n_restarts
+            );
+        }
         if status.state() == ServiceState::Errored {
             bail!("{} entered failed state", status.unit);
         }
         Ok(status.state() == ServiceState::Online)
     })
     .await?;
-    let status = backend.status(&config.name).await?;
-    if status.state() != ServiceState::Online {
-        bail!("{} stopped responding after the health check", status.unit);
-    }
-    Ok((health, status.main_pid))
+    let stable = wait_stable(backend, &config.name, &online, health_window).await?;
+    Ok((health, stable.main_pid))
 }
 
 async fn rollback_after_failed_deploy(
@@ -111,6 +155,7 @@ async fn rollback_after_failed_deploy(
     probe: &dyn HealthProbe,
     config: &ServiceConfig,
     previous: &Path,
+    stability_window: Option<Duration>,
 ) -> Result<()> {
     if !previous.exists() {
         bail!("previous binary {} does not exist", previous.display());
@@ -124,7 +169,7 @@ async fn rollback_after_failed_deploy(
             .unwrap_or_else(|| config.name.clone())
     ));
     atomic_copy(previous, &restore, current)?;
-    restart_and_check(backend, probe, config, None).await?;
+    restart_and_check(backend, probe, config, None, stability_window).await?;
     Ok(())
 }
 
@@ -133,6 +178,16 @@ pub async fn rollback(
     probe: &dyn HealthProbe,
     config: &ServiceConfig,
     check_health: bool,
+) -> Result<DeployReport> {
+    rollback_with_options(backend, probe, config, check_health, None).await
+}
+
+pub async fn rollback_with_options(
+    backend: &dyn SystemdBackend,
+    probe: &dyn HealthProbe,
+    config: &ServiceConfig,
+    check_health: bool,
+    stability_window: Option<Duration>,
 ) -> Result<DeployReport> {
     let started = Instant::now();
     let _lock = lock_install(config)?;
@@ -156,8 +211,8 @@ pub async fn rollback(
     ensure_regular_executable(&previous)?;
     atomic_copy(&previous, &restore, current)?;
 
-    let (health, new_pid) = if check_health {
-        restart_and_check(backend, probe, config, None)
+    let (health, new_pid) = if check_health && config.port.is_some() {
+        restart_and_check(backend, probe, config, None, stability_window)
             .await
             .map_err(|err| {
                 ExitError::health(format!(
@@ -165,11 +220,16 @@ pub async fn rollback(
                 ))
             })?
     } else {
+        backend.reset_failed(&config.name).await?;
         backend.restart(&config.name).await?;
-        let status = wait_until_online(backend, &config.name, Duration::from_secs(45)).await?;
+        let online =
+            wait_until_online_checked(backend, &config.name, Duration::from_secs(45), 0).await?;
+        let window = stability_window.unwrap_or(STABILITY_WITHOUT_PROBE);
+        let status = wait_stable(backend, &config.name, &online, window).await?;
         (
             HealthResult {
                 ok: true,
+                note: Some(format!("no health probe; stable for {}s", window.as_secs())),
                 ..HealthResult::default()
             },
             status.main_pid,

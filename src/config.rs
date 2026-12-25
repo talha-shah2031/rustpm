@@ -112,18 +112,14 @@ pub struct ServiceConfig {
     pub env_file: Option<PathBuf>,
     #[serde(default)]
     pub user: Option<String>,
-    #[serde(default = "default_port")]
-    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     #[serde(default)]
     pub health: HealthConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
     #[serde(default)]
     pub deploy: DeployConfig,
-}
-
-fn default_port() -> u16 {
-    3000
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -184,8 +180,9 @@ impl ServiceConfig {
         }
     }
 
-    pub fn health_url(&self) -> String {
-        format!("http://127.0.0.1:{}{}", self.port, self.health.path)
+    pub fn health_url(&self) -> Option<String> {
+        self.port
+            .map(|port| format!("http://127.0.0.1:{}{}", port, self.health.path))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -242,7 +239,7 @@ impl ServiceConfig {
                 bail!("user must be a Unix user name or numeric uid");
             }
         }
-        if self.port == 0 {
+        if self.port == Some(0) {
             bail!("port must be between 1 and 65535");
         }
         if self.health.path.is_empty() || !self.health.path.starts_with('/') {
@@ -488,7 +485,7 @@ mod tests {
             install_dir: PathBuf::from("/opt/myapp"),
             env_file: Some(PathBuf::from("/opt/myapp/.env")),
             user: Some("ec2-user".to_string()),
-            port: 3000,
+            port: Some(3000),
             health: HealthConfig::default(),
             limits: LimitsConfig::default(),
             deploy: DeployConfig::default(),
@@ -527,7 +524,7 @@ mod tests {
         assert!(config.validate().is_err());
 
         let mut config = sample();
-        config.port = 0;
+        config.port = Some(0);
         assert!(config.validate().is_err());
     }
 
@@ -553,7 +550,33 @@ mod tests {
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: ServiceConfig = toml::from_str(&text).unwrap();
         assert_eq!(parsed.name, "myapp");
-        assert_eq!(parsed.port, 3000);
+        assert_eq!(parsed.port, Some(3000));
         assert_eq!(parsed.health.path, "/health");
+    }
+
+    #[test]
+    fn missing_port_stays_missing_and_is_not_serialized() {
+        let mut config = sample();
+        config.port = None;
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(!text.contains("port ="));
+        let parsed: ServiceConfig = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.port, None);
+        assert_eq!(parsed.health_url(), None);
+    }
+
+    #[test]
+    fn existing_explicit_port_is_preserved() {
+        let text = r#"
+name = "myapp"
+bin = "/opt/myapp/myapp"
+port = 3000
+"#;
+        let parsed: ServiceConfig = toml::from_str(text).unwrap();
+        assert_eq!(parsed.port, Some(3000));
+        assert_eq!(
+            parsed.health_url().as_deref(),
+            Some("http://127.0.0.1:3000/health")
+        );
     }
 }

@@ -13,10 +13,14 @@ pub struct HealthResult {
     pub status: Option<u16>,
     pub latency_ms: u64,
     pub error: Option<String>,
+    pub note: Option<String>,
 }
 
 impl HealthResult {
     pub fn describe(&self) -> String {
+        if let Some(note) = &self.note {
+            return note.clone();
+        }
         match (&self.error, self.status) {
             (Some(err), _) => format!("failed: {err}"),
             (None, Some(status)) => format!("HTTP {status} in {} ms", self.latency_ms),
@@ -70,6 +74,7 @@ impl HealthProbe for HttpHealthProbe {
                         status: Some(status),
                         latency_ms,
                         error: None,
+                        note: None,
                     }
                 }
                 Err(err) => HealthResult {
@@ -77,6 +82,7 @@ impl HealthProbe for HttpHealthProbe {
                     status: None,
                     latency_ms,
                     error: Some(short_error(&err.to_string())),
+                    note: None,
                 },
             }
         })

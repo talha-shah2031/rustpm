@@ -121,6 +121,7 @@ impl SystemdBackend for ShellBackend {
     control_method!(start, "start");
     control_method!(stop, "stop");
     control_method!(restart, "restart");
+    control_method!(reset_failed, "reset-failed");
     control_method!(reload, "reload");
     control_method!(enable, "enable");
     control_method!(disable, "disable");

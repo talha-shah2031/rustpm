@@ -126,13 +126,18 @@ async fn run_inner(
                 }
                 refresh(&mut app, paths, backend, &journal, &mut tracker).await;
                 if health_task.is_none() && app.tick.is_multiple_of(5) {
-                    let index = app.selected;
-                    if let Some(service) = app.selected_service().filter(|service| service.status.main_pid.is_some()) {
+                    let port = app.selected_service().and_then(|service| service.config.port);
+                    if let (Some(service), Some(port)) = (
+                        app.selected_service()
+                            .filter(|service| service.status.main_pid.is_some()),
+                        port,
+                    ) {
+                        let index = app.selected;
                         let probe = probe.clone();
                         let mut config = service.config.clone();
                         config.health.timeout_secs = config.health.timeout_secs.min(2);
                         health_task = Some(tokio::spawn(async move {
-                            (index, probe.check(&config.health, config.port).await)
+                            (index, probe.check(&config.health, port).await)
                         }));
                     }
                 }

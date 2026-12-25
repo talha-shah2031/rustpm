@@ -19,6 +19,10 @@ impl Check for HealthCheck {
 
         if let Some(health) = &ctx.health {
             if !health.ok {
+                let url = ctx
+                    .config
+                    .health_url()
+                    .unwrap_or_else(|| "the configured health endpoint".to_string());
                 findings.push(Finding::new(
                     Severity::Critical,
                     format!(
@@ -28,12 +32,11 @@ impl Check for HealthCheck {
                     ),
                     format!(
                         "curl -v {} and inspect `rustpm logs {} --err --since 10m`",
-                        ctx.config.health_url(),
-                        ctx.config.name
+                        url, ctx.config.name
                     ),
                 ));
             }
-        } else if ctx.status.main_pid.is_some() {
+        } else if ctx.status.main_pid.is_some() && ctx.config.port.is_some() {
             findings.push(Finding::new(
                 Severity::Warn,
                 "health endpoint has not been sampled yet",

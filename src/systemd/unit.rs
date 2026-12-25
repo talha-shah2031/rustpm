@@ -135,7 +135,7 @@ mod tests {
             install_dir: PathBuf::from("/opt/myapp"),
             env_file: Some(PathBuf::from("/opt/myapp/.env")),
             user: Some("ec2-user".to_string()),
-            port: 3000,
+            port: Some(3000),
             health: HealthConfig::default(),
             limits: LimitsConfig {
                 memory_max: Some("512M".to_string()),

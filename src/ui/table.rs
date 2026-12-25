@@ -17,7 +17,7 @@ pub struct ServiceRow {
     pub cpu_percent: Option<f64>,
     pub memory_bytes: u64,
     pub health: Option<&'static str>,
-    pub port: u16,
+    pub port: Option<u16>,
     pub user: Option<String>,
     pub bin: PathBuf,
 }
@@ -42,7 +42,7 @@ struct JsonRow<'a> {
     cpu_percent: Option<f64>,
     memory_bytes: u64,
     pid: Option<u32>,
-    port: u16,
+    port: Option<u16>,
     bin: String,
     health: Option<&'static str>,
     #[serde(flatten)]
@@ -203,7 +203,14 @@ fn build_row(id: usize, row: &ServiceRow, color: bool, wide: bool) -> Vec<Cell> 
     ];
     if wide {
         cells.extend([
-            right_cell(row.port.to_string(), color, None, false),
+            right_cell(
+                row.port
+                    .map(|port| port.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                color,
+                None,
+                false,
+            ),
             Cell::new(row.status.unit_file_state.as_deref().unwrap_or("-")),
             Cell::new(row.user.as_deref().unwrap_or("root")),
             Cell::new(row.health.unwrap_or("-")),
@@ -342,7 +349,7 @@ mod tests {
             cpu_percent: Some(1.2),
             memory_bytes: 48 * 1024 * 1024,
             health: None,
-            port: 3000,
+            port: Some(3000),
             user: None,
             bin: PathBuf::from("/opt/myapp/myapp"),
         }

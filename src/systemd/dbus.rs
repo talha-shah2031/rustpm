@@ -183,6 +183,24 @@ mod imp {
             Box::pin(async move { self.call_unit_method("RestartUnit", name).await })
         }
 
+        fn reset_failed<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let unit = unit_name(name);
+                let manager = self.manager().await?;
+                let result = manager
+                    .call_method("ResetFailedUnit", &(unit.as_str(),))
+                    .await;
+                if let Err(zbus::Error::MethodError(name, _, _)) = &result {
+                    if name.as_str() == "org.freedesktop.systemd1.NoSuchUnit" {
+                        return Ok(());
+                    }
+                }
+                result
+                    .map(|_: ()| ())
+                    .with_context(|| format!("systemd reset-failed {unit} failed"))
+            })
+        }
+
         fn reload<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<()>> {
             Box::pin(async move { self.call_unit_method("ReloadUnit", name).await })
         }

@@ -11,15 +11,20 @@ impl Check for ConfigSanityCheck {
     fn run(&self, ctx: &ServiceContext) -> Vec<Finding> {
         let mut findings = Vec::new();
 
+        let port_arg = ctx
+            .config
+            .port
+            .map(|port| format!(" --port {port}"))
+            .unwrap_or_default();
         if !ctx.unit_path.exists() {
             findings.push(Finding::new(
                 Severity::Critical,
                 format!("unit file {} is missing", ctx.unit_path.display()),
                 format!(
-                    "regenerate the unit with `sudo rustpm init --force --name {} --bin {} --port {}` and the service's original options",
+                    "regenerate the unit with `sudo rustpm init --force --name {} --bin {}{}` and the service's original options",
                     ctx.config.name,
                     ctx.config.bin.display(),
-                    ctx.config.port
+                    port_arg
                 ),
             ));
         } else if let Some(unit) = &ctx.unit_contents {
@@ -34,10 +39,10 @@ impl Check for ConfigSanityCheck {
                         Severity::Warn,
                         format!("unit file is missing {label}"),
                         format!(
-                            "regenerate the unit with `sudo rustpm init --force --name {} --bin {} --port {}` and the service's original options",
+                            "regenerate the unit with `sudo rustpm init --force --name {} --bin {}{}` and the service's original options",
                             ctx.config.name,
                             ctx.config.bin.display(),
-                            ctx.config.port
+                            port_arg
                         ),
                     ));
                 }

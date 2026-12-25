@@ -6,8 +6,9 @@ use rustpm::health::{BoxFuture, HealthProbe, HealthResult};
 use rustpm::systemd::{BoxFuture as SystemdFuture, SystemdBackend, UnitStatus};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 struct MockBackend {
@@ -47,7 +48,7 @@ impl SystemdBackend for MockBackend {
                 active_state: if state.active { "active" } else { "inactive" }.to_string(),
                 sub_state: if state.active { "running" } else { "dead" }.to_string(),
                 main_pid: state.active.then_some(state.pid),
-                n_restarts: state.restarts,
+                n_restarts: 0,
                 ..UnitStatus::default()
             })
         })
@@ -78,6 +79,10 @@ impl SystemdBackend for MockBackend {
     }
 
     fn reload<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reset_failed<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -133,6 +138,7 @@ impl HealthProbe for Probe {
                     status: Some(503),
                     latency_ms: 3,
                     error: None,
+                    note: None,
                 }
             } else {
                 HealthResult {
@@ -140,6 +146,7 @@ impl HealthProbe for Probe {
                     status: Some(200),
                     latency_ms: 4,
                     error: None,
+                    note: None,
                 }
             }
         })
@@ -170,7 +177,7 @@ fn config(root: &Path) -> ServiceConfig {
         install_dir: install,
         env_file: None,
         user: None,
-        port: 3999,
+        port: Some(3999),
         health: HealthConfig {
             timeout_secs: 1,
             interval_ms: 10,
@@ -207,6 +214,7 @@ async fn deploy_replaces_binary_and_reports_pid_change() {
             source_bin: source,
             verify: false,
             health_timeout: Some(1),
+            stability_window: Some(std::time::Duration::from_millis(20)),
         },
     )
     .await
@@ -241,6 +249,7 @@ async fn failed_health_check_restores_previous_binary_and_exits_3() {
             source_bin: source,
             verify: false,
             health_timeout: Some(1),
+            stability_window: Some(std::time::Duration::from_millis(20)),
         },
     )
     .await
@@ -264,13 +273,81 @@ async fn rollback_restores_previous_binary() {
     write_executable(&config.install_dir().join("myapp.prev"), b"old");
     let backend = MockBackend::new(300);
 
-    let report = deploy::rollback(&backend, &Probe::healthy(), &config, true)
-        .await
-        .unwrap();
+    let report = deploy::rollback_with_options(
+        &backend,
+        &Probe::healthy(),
+        &config,
+        true,
+        Some(Duration::from_millis(20)),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(fs::read(&config.bin).unwrap(), b"old");
     assert_eq!(report.old_pid, Some(300));
     assert_eq!(report.new_pid, Some(301));
     assert!(report.health.ok);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[derive(Clone)]
+struct CountingProbe {
+    calls: Arc<AtomicUsize>,
+}
+
+impl HealthProbe for CountingProbe {
+    fn check<'a>(&'a self, _config: &'a HealthConfig, _port: u16) -> BoxFuture<'a, HealthResult> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            HealthResult {
+                ok: true,
+                status: Some(200),
+                latency_ms: 1,
+                error: None,
+                note: None,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn no_port_deploy_and_rollback_never_probe_and_use_stability_check() {
+    let root = temp_root("no-port");
+    let mut config = config(&root);
+    config.port = None;
+    write_executable(&config.bin, b"old");
+    let source = root.join("new-build");
+    write_executable(&source, b"new");
+    let backend = MockBackend::new(400);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = CountingProbe {
+        calls: calls.clone(),
+    };
+    let options = DeployOptions {
+        source_bin: source,
+        verify: false,
+        health_timeout: Some(1),
+        stability_window: Some(Duration::from_millis(20)),
+    };
+
+    let report = deploy::deploy(&backend, &probe, &config, &options)
+        .await
+        .unwrap();
+    assert!(report.health.ok);
+    assert!(report.health.describe().contains("stable for"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    write_executable(&config.install_dir().join("myapp.prev"), b"old");
+    let report = deploy::rollback_with_options(
+        &backend,
+        &probe,
+        &config,
+        true,
+        Some(Duration::from_millis(20)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(report.health.describe().contains("stable for"));
     fs::remove_dir_all(&root).unwrap();
 }

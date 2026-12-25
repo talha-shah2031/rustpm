@@ -503,7 +503,15 @@ impl App {
             ),
             detail_line(
                 "restarts",
-                format!("{} · port {}", status.n_restarts, service.config.port),
+                format!(
+                    "{} · {}",
+                    status.n_restarts,
+                    service
+                        .config
+                        .port
+                        .map(|port| format!("port {port}"))
+                        .unwrap_or_else(|| "no port".to_string())
+                ),
             ),
             detail_line("binary", service.config.bin.display().to_string()),
             detail_line("last exit", &exit),
