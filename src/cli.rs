@@ -335,6 +335,10 @@ pub struct RollbackArgs {
 pub struct InfoArgs {
     /// Service name or numeric id.
     pub name: String,
+
+    /// Show environment variable values instead of masking them.
+    #[arg(long)]
+    pub show_env: bool,
 }
 
 #[derive(Debug, Args)]

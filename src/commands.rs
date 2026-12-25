@@ -1067,6 +1067,11 @@ async fn cmd_info(
     let samples = store.load_samples(&config.name, Duration::from_secs(3600));
     let (environment, live_environment) =
         effective_environment(backend.as_ref(), &config, &status).await?;
+    let environment = if args.show_env {
+        environment
+    } else {
+        mask_environment(environment)
+    };
     let unit_path = paths.unit_file(&config.name);
     let probe = HttpHealthProbe::new()?;
     let health_config = HealthConfig {
@@ -1206,21 +1211,8 @@ fn format_last_exit(status: &UnitStatus) -> String {
 
 fn mask_environment(entries: BTreeMap<String, String>) -> BTreeMap<String, String> {
     entries
-        .into_iter()
-        .map(|(key, value)| {
-            let upper = key.to_ascii_uppercase();
-            let sensitive = ["KEY", "SECRET", "TOKEN", "PASSWORD"]
-                .iter()
-                .any(|needle| upper.contains(needle));
-            (
-                key,
-                if sensitive {
-                    "********".to_string()
-                } else {
-                    value
-                },
-            )
-        })
+        .into_keys()
+        .map(|key| (key, "********".to_string()))
         .collect()
 }
 
@@ -1241,7 +1233,7 @@ async fn effective_environment(
                     .filter_map(|entry| entry.split_once('='))
                     .map(|(key, value)| (key.to_owned(), value.to_owned()))
                     .collect();
-                return Ok((mask_environment(entries), true));
+                return Ok((entries, true));
             }
         }
     }
@@ -1250,7 +1242,7 @@ async fn effective_environment(
         .await?
         .into_iter()
         .collect();
-    Ok((mask_environment(entries), false))
+    Ok((entries, false))
 }
 
 pub(crate) fn service_disk_usage(config: &ServiceConfig) -> Option<f64> {
@@ -1515,3 +1507,30 @@ complete -c rustpm -n '__fish_use_subcommand' -a completions -d 'Shell completio
 complete -c rustpm -n '__fish_use_subcommand' -a daemon -d 'Run metrics agent'
 complete -c rustpm -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn default_masking_hides_every_environment_value_including_database_url() {
+        let env = BTreeMap::from([
+            (
+                "DATABASE_URL".to_string(),
+                "postgres://user:secret@db/prod".to_string(),
+            ),
+            ("APP_ENV".to_string(), "production".to_string()),
+        ]);
+        let masked = mask_environment(env.clone());
+        assert_eq!(masked["DATABASE_URL"], "********");
+        assert_eq!(masked["APP_ENV"], "********");
+        assert!(masked.contains_key("DATABASE_URL"));
+        assert!(masked.contains_key("APP_ENV"));
+        let json = serde_json::to_string(&masked).unwrap();
+        assert!(json.contains("DATABASE_URL"));
+        assert!(!json.contains("secret"));
+        assert!(!json.contains("production"));
+        assert_eq!(env["DATABASE_URL"], "postgres://user:secret@db/prod");
+    }
+}
