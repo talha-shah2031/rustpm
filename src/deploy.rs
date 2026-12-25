@@ -221,7 +221,18 @@ async fn wait_for_online_after_job(
     backend: &dyn SystemdBackend,
     name: &str,
 ) -> Result<crate::systemd::UnitStatus> {
-    wait_until_online_checked(backend, name, Duration::from_secs(45), 0).await
+    // Capture raw NRestarts immediately after the start/restart job, before
+    // waiting for the unit to report online. A fresh start/restart baseline is
+    // 0; taking it later would miss a crash that happened during startup.
+    let baseline = backend.status(name).await?;
+    if baseline.n_restarts > 0 {
+        bail!(
+            "unit {} restarted unexpectedly immediately after start (NRestarts {}; expected baseline 0)",
+            baseline.unit,
+            baseline.n_restarts
+        );
+    }
+    wait_until_online_checked(backend, name, Duration::from_secs(45), baseline.n_restarts).await
 }
 
 async fn wait_for_health(

@@ -4,6 +4,7 @@ set -euo pipefail
 cli=$(realpath "$1")
 scratch=$(mktemp -d "${RUNNER_TEMP:?}/rustpm-cli.XXXXXX")
 name="ci-smoke"
+crash_name="ci-crash"
 unit="rustpm-$name.service"
 user=$(id -un)
 port=43210
@@ -21,6 +22,7 @@ cleanup() {
     sudo journalctl -u "$unit" -n 50 --no-pager || true
   fi
   sudo "$cli" "${args[@]}" --backend shell delete "$name" --yes >/dev/null 2>&1 || true
+  sudo "$cli" "${args[@]}" --backend shell delete "$crash_name" --yes >/dev/null 2>&1 || true
   rm -rf -- "$scratch"
   return "$result"
 }
@@ -108,6 +110,20 @@ test "$pid" != "$("$cli" "${args[@]}" --backend shell pid "$name")"
 sudo journalctl --sync
 sudo "$cli" "${args[@]}" logs "$name" --no-follow > "$scratch/logs.txt"
 grep -q 'rustpm systemd smoke test' "$scratch/logs.txt"
+
+# A binary that crashes 1 second after start must not be reported as started.
+crash_app="$scratch/crash-after-1s"
+printf '#!/bin/sh\nsleep 1\nexit 1\n' > "$crash_app"
+chmod +x "$crash_app"
+sudo "$cli" "${args[@]}" --backend dbus init --name "$crash_name" \
+  --bin "$crash_app" --cwd "$workdir" --user "$user" --health-type none
+if sudo "$cli" "${args[@]}" --backend dbus start "$crash_name" > "$scratch/crash.out" 2>&1; then
+  echo 'start should fail for a binary that crashes after 1 second' >&2
+  exit 1
+fi
+grep -q "$crash_name" "$scratch/crash.out"
+grep -Eq 'stability window|restarted unexpectedly' "$scratch/crash.out"
+sudo "$cli" "${args[@]}" --backend shell delete "$crash_name" --yes
 
 test -z "$(sudo "$cli" "${args[@]}" --backend shell save)"
 sudo "$cli" "${args[@]}" --backend shell disable "$name"
