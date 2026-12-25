@@ -68,6 +68,12 @@ pub struct GlobalConfig {
     pub health_timeout_secs: u64,
     #[serde(default = "default_interval")]
     pub sample_interval_secs: u64,
+    /// systemd StartLimitIntervalSec (seconds) for managed units.
+    #[serde(default = "default_start_limit_interval")]
+    pub start_limit_interval_secs: u64,
+    /// systemd StartLimitBurst for managed units.
+    #[serde(default = "default_start_limit_burst")]
+    pub start_limit_burst: u32,
 }
 
 impl Default for GlobalConfig {
@@ -78,8 +84,18 @@ impl Default for GlobalConfig {
             health_path: default_health_path(),
             health_timeout_secs: default_health_timeout(),
             sample_interval_secs: default_interval(),
+            start_limit_interval_secs: default_start_limit_interval(),
+            start_limit_burst: default_start_limit_burst(),
         }
     }
+}
+
+fn default_start_limit_interval() -> u64 {
+    60
+}
+
+fn default_start_limit_burst() -> u32 {
+    5
 }
 
 fn default_true() -> bool {
@@ -376,6 +392,18 @@ pub fn load_global(paths: &Paths) -> Result<GlobalConfig> {
     if config.sample_interval_secs == 0 {
         bail!(
             "sample_interval_secs in {} must be greater than zero",
+            path.display()
+        );
+    }
+    if config.start_limit_interval_secs == 0 {
+        bail!(
+            "start_limit_interval_secs in {} must be greater than zero",
+            path.display()
+        );
+    }
+    if config.start_limit_burst == 0 {
+        bail!(
+            "start_limit_burst in {} must be greater than zero",
             path.display()
         );
     }
@@ -683,5 +711,53 @@ port = 3000
             parsed.health_url().as_deref(),
             Some("http://127.0.0.1:3000/health")
         );
+    }
+
+    #[test]
+    fn global_start_limits_have_defaults_and_reject_zero() {
+        let root = std::env::temp_dir().join(format!(
+            "rustpm-global-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let paths = Paths::for_root(&root);
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let defaults = load_global(&paths).unwrap();
+        assert_eq!(defaults.start_limit_interval_secs, 60);
+        assert_eq!(defaults.start_limit_burst, 5);
+
+        fs::write(
+            paths.global_config(),
+            "start_limit_interval_secs = 0\nstart_limit_burst = 5\n",
+        )
+        .unwrap();
+        assert!(load_global(&paths)
+            .unwrap_err()
+            .to_string()
+            .contains("start_limit_interval_secs"));
+
+        fs::write(
+            paths.global_config(),
+            "start_limit_interval_secs = 30\nstart_limit_burst = 0\n",
+        )
+        .unwrap();
+        assert!(load_global(&paths)
+            .unwrap_err()
+            .to_string()
+            .contains("start_limit_burst"));
+
+        fs::write(
+            paths.global_config(),
+            "start_limit_interval_secs = 30\nstart_limit_burst = 3\n",
+        )
+        .unwrap();
+        let custom = load_global(&paths).unwrap();
+        assert_eq!(custom.start_limit_interval_secs, 30);
+        assert_eq!(custom.start_limit_burst, 3);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

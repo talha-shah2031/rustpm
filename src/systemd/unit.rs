@@ -4,11 +4,18 @@ use std::path::Path;
 use crate::config::{GlobalConfig, ServiceConfig};
 
 /// Render a systemd unit for a managed service.
-pub fn generate_unit(config: &ServiceConfig, _global: &GlobalConfig, hardening: bool) -> String {
+pub fn generate_unit(config: &ServiceConfig, global: &GlobalConfig, hardening: bool) -> String {
     let mut out = String::new();
     writeln!(out, "[Unit]").unwrap();
     writeln!(out, "Description=rustpm managed service: {}", config.name).unwrap();
     writeln!(out, "After=network.target").unwrap();
+    writeln!(
+        out,
+        "StartLimitIntervalSec={}",
+        global.start_limit_interval_secs
+    )
+    .unwrap();
+    writeln!(out, "StartLimitBurst={}", global.start_limit_burst).unwrap();
     writeln!(out).unwrap();
 
     writeln!(out, "[Service]").unwrap();
@@ -153,6 +160,8 @@ mod tests {
             "EnvironmentFile=/opt/myapp/.env",
             "Restart=always",
             "RestartSec=3",
+            "StartLimitIntervalSec=60",
+            "StartLimitBurst=5",
             "LimitNOFILE=65535",
             "KillSignal=SIGTERM",
             "TimeoutStopSec=30",
@@ -183,6 +192,19 @@ mod tests {
         config.bin = PathBuf::from("/opt/my app/my app");
         let unit = generate_unit(&config, &GlobalConfig::default(), true);
         assert!(unit.contains("ExecStart=\"/opt/my app/my app\""));
+    }
+
+    #[test]
+    fn start_limits_can_be_overridden_from_global_config() {
+        let global = GlobalConfig {
+            start_limit_interval_secs: 30,
+            start_limit_burst: 3,
+            ..GlobalConfig::default()
+        };
+        let unit = generate_unit(&config(), &global, true);
+        assert!(unit.contains("[Unit]\n"));
+        assert!(unit.contains("StartLimitIntervalSec=30\n"));
+        assert!(unit.contains("StartLimitBurst=3\n"));
     }
 
     #[test]
