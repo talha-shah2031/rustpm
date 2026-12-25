@@ -8,6 +8,7 @@ pub mod health;
 pub mod logs;
 pub mod metrics;
 pub mod restarts;
+pub mod save;
 pub mod systemd;
 pub mod ui;
 

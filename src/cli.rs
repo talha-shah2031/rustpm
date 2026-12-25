@@ -102,6 +102,9 @@ pub enum Command {
     /// Disable a service at boot.
     Disable(NameArgs),
 
+    /// Enable running services at boot and disable stopped ones.
+    Save,
+
     /// Stop, disable, and remove a service and its metadata.
     Delete(DeleteArgs),
 

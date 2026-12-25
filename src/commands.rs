@@ -161,6 +161,10 @@ pub async fn run(cli: Cli) -> Result<()> {
             ensure_privileges(&paths, env_no_sudo(), "disable")?;
             cmd_enable(&paths, args, false, backend_choice, &systemctl, color).await
         }
+        Command::Save => {
+            ensure_privileges(&paths, env_no_sudo(), "save")?;
+            cmd_save(&paths, backend_choice, &systemctl, color).await
+        }
         Command::Delete(args) => {
             ensure_privileges(&paths, env_no_sudo(), "delete")?;
             cmd_delete(&paths, args, backend_choice, &systemctl, color).await
@@ -699,6 +703,45 @@ async fn cmd_enable(
         println!("{} {} at boot", verb.green().bold(), config.name);
     } else {
         println!("{verb} {} at boot", config.name);
+    }
+    Ok(())
+}
+
+async fn cmd_save(
+    paths: &Paths,
+    backend_choice: BackendChoice,
+    systemctl: &str,
+    color: bool,
+) -> Result<()> {
+    let configs = config::load_all(paths)?;
+    if configs.is_empty() {
+        return Ok(());
+    }
+    let backend = create_managed_backend(paths, backend_choice, systemctl).await?;
+    let names: Vec<String> = configs.into_iter().map(|config| config.name).collect();
+    let report = crate::save::save_all(backend.as_ref(), &names).await?;
+    for change in &report.changes {
+        if color {
+            println!("{}", change.green().bold());
+        } else {
+            println!("{change}");
+        }
+    }
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    for error in &report.errors {
+        eprintln!("error: {error}");
+    }
+    if !report.errors.is_empty() {
+        return Err(ExitError::new(
+            1,
+            format!(
+                "save failed for {} service(s); other services were still processed",
+                report.errors.len()
+            ),
+        )
+        .into());
     }
     Ok(())
 }
@@ -1443,7 +1486,7 @@ _rustpm() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="init list ls status start pid signal stop restart reload enable disable delete logs monit deploy rollback doctor info completions daemon"
+    commands="init list ls status start pid signal stop restart reload enable disable save delete logs monit deploy rollback doctor info check update completions daemon"
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
         return 0
@@ -1475,6 +1518,7 @@ _rustpm() {
     'reload:Reload a service'
     'enable:Enable a service at boot'
     'disable:Disable a service at boot'
+    'save:Enable running services at boot and disable stopped ones'
     'delete:Remove a service'
     'logs:Follow or print journal logs'
     'monit:Open the live dashboard'
@@ -1515,6 +1559,7 @@ complete -c rustpm -n '__fish_use_subcommand' -a restart -d 'Restart a service'
 complete -c rustpm -n '__fish_use_subcommand' -a reload -d 'Reload a service'
 complete -c rustpm -n '__fish_use_subcommand' -a enable -d 'Enable at boot'
 complete -c rustpm -n '__fish_use_subcommand' -a disable -d 'Disable at boot'
+complete -c rustpm -n '__fish_use_subcommand' -a save -d 'Match boot enablement to running state'
 complete -c rustpm -n '__fish_use_subcommand' -a delete -d 'Delete a service'
 complete -c rustpm -n '__fish_use_subcommand' -a logs -d 'Show logs'
 complete -c rustpm -n '__fish_use_subcommand' -a monit -d 'Open dashboard'

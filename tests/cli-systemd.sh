@@ -109,14 +109,20 @@ sudo journalctl --sync
 sudo "$cli" "${args[@]}" logs "$name" --no-follow > "$scratch/logs.txt"
 grep -q 'rustpm systemd smoke test' "$scratch/logs.txt"
 
+test -z "$(sudo "$cli" "${args[@]}" --backend shell save)"
+sudo "$cli" "${args[@]}" --backend shell disable "$name"
+save_output=$(sudo "$cli" "${args[@]}" --backend dbus save)
+test "$save_output" = "enabled $name at boot (running)"
+
 sudo "$cli" "${args[@]}" --backend shell stop "$name"
 if "$cli" "${args[@]}" --backend shell pid "$name"; then
   echo 'pid should fail for stopped services' >&2
   exit 1
 fi
-sudo "$cli" "${args[@]}" --backend shell disable "$name"
+save_output=$(sudo "$cli" "${args[@]}" --backend shell save)
+test "$save_output" = "disabled $name at boot (stopped)"
 "$cli" "${args[@]}" --backend dbus list --wide --no-cpu --json |
   jq -e '.[0] | .status == "stopped" and .boot == "disabled" and .health == null'
-sudo "$cli" "${args[@]}" --backend shell enable "$name"
+test -z "$(sudo "$cli" "${args[@]}" --backend dbus save)"
 sudo "$cli" "${args[@]}" --backend shell delete "$name" --yes
 "$cli" "${args[@]}" --backend shell list --json | jq -e 'length == 0'
