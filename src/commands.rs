@@ -402,14 +402,16 @@ async fn cmd_init(
     }
 
     if args.start {
-        backend.start(&name).await?;
-        let status = wait_until_online(backend.as_ref(), &name, Duration::from_secs(45)).await?;
+        let probe = HttpHealthProbe::new()?;
+        let (health, pid) =
+            deploy::start_and_verify(backend.as_ref(), &probe, &service, None).await?;
+        if !health.ok {
+            bail!("{}", health.describe());
+        }
         println!(
             "started {} (pid {})",
             name,
-            status
-                .main_pid
-                .map(|pid| pid.to_string())
+            pid.map(|pid| pid.to_string())
                 .unwrap_or_else(|| "-".to_string())
         );
     } else {
@@ -597,26 +599,20 @@ async fn cmd_lifecycle(
 ) -> Result<()> {
     let configs = config::resolve_selector(paths, &args.target)?;
     let backend = create_backend(backend_choice, systemctl).await?;
+    let probe = HttpHealthProbe::new()?;
     let mut failures = Vec::new();
 
     for config in configs {
         let result = match action {
-            Lifecycle::Start => match backend.start(&config.name).await {
-                Ok(()) => {
-                    wait_until_online(backend.as_ref(), &config.name, Duration::from_secs(45))
-                        .await
-                        .map(|status| {
-                            format!(
-                                "started (pid {})",
-                                status
-                                    .main_pid
-                                    .map(|pid| pid.to_string())
-                                    .unwrap_or_else(|| "-".to_string())
-                            )
-                        })
-                }
-                Err(err) => Err(err),
-            },
+            Lifecycle::Start => deploy::start_and_verify(backend.as_ref(), &probe, &config, None)
+                .await
+                .map(|(_, pid)| {
+                    format!(
+                        "started (pid {})",
+                        pid.map(|pid| pid.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    )
+                }),
             Lifecycle::Stop => match backend.stop(&config.name).await {
                 Ok(()) => {
                     wait_until_stopped(backend.as_ref(), &config.name, Duration::from_secs(35))
@@ -625,22 +621,17 @@ async fn cmd_lifecycle(
                 }
                 Err(err) => Err(err),
             },
-            Lifecycle::Restart => match backend.restart(&config.name).await {
-                Ok(()) => {
-                    wait_until_online(backend.as_ref(), &config.name, Duration::from_secs(45))
-                        .await
-                        .map(|status| {
-                            format!(
-                                "online (pid {})",
-                                status
-                                    .main_pid
-                                    .map(|pid| pid.to_string())
-                                    .unwrap_or_else(|| "-".to_string())
-                            )
-                        })
-                }
-                Err(err) => Err(err),
-            },
+            Lifecycle::Restart => {
+                deploy::restart_and_verify(backend.as_ref(), &probe, &config, None)
+                    .await
+                    .map(|(_, pid)| {
+                        format!(
+                            "online (pid {})",
+                            pid.map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "-".to_string())
+                        )
+                    })
+            }
             Lifecycle::Reload => backend
                 .reload(&config.name)
                 .await

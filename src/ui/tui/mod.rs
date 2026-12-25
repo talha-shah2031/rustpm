@@ -20,9 +20,7 @@ use crate::health::{HealthProbe, HealthResult, HttpHealthProbe};
 use crate::logs::{unit_names, Journal, JournalOptions};
 use crate::metrics::cgroup::{self, CpuTracker};
 use crate::metrics::MetricStore;
-use crate::systemd::{
-    wait_until_online, wait_until_stopped, BoxFuture, ServiceState, SystemdBackend,
-};
+use crate::systemd::{wait_until_stopped, BoxFuture, ServiceState, SystemdBackend};
 
 pub async fn run(
     paths: &Paths,
@@ -96,13 +94,13 @@ async fn run_inner(
                         if control.is_some() {
                             app.message("another service action is still running");
                         } else if let Some(service) = app.services.get(index) {
-                            let name = service.config.name.clone();
+                            let config = service.config.clone();
                             let stop = matches!(service.status.state(), ServiceState::Online | ServiceState::Restarting);
                             control = Some(Box::pin(async move {
-                                let result = control_service(backend, &name, action, stop).await;
+                                let result = control_service(backend, probe, &config, action, stop).await;
                                 match result {
-                                    Ok(message) => format!("{name}: {message}"),
-                                    Err(err) => format!("{name}: {err:#}"),
+                                    Ok(message) => format!("{}: {message}", config.name),
+                                    Err(err) => format!("{}: {err:#}", config.name),
                                 }
                             }));
                         }
@@ -159,22 +157,21 @@ async fn run_inner(
 
 async fn control_service(
     backend: &dyn SystemdBackend,
-    name: &str,
+    probe: &HttpHealthProbe,
+    config: &ServiceConfig,
     action: app::UiAction,
     stop: bool,
 ) -> Result<&'static str> {
     if matches!(action, app::UiAction::Restart(_)) {
-        backend.restart(name).await?;
-        wait_until_online(backend, name, Duration::from_secs(45)).await?;
+        crate::deploy::restart_and_verify(backend, probe, config, None).await?;
         return Ok("restarted");
     }
     if stop {
-        backend.stop(name).await?;
-        wait_until_stopped(backend, name, Duration::from_secs(35)).await?;
+        backend.stop(&config.name).await?;
+        wait_until_stopped(backend, &config.name, Duration::from_secs(35)).await?;
         return Ok("stopped");
     }
-    backend.start(name).await?;
-    wait_until_online(backend, name, Duration::from_secs(45)).await?;
+    crate::deploy::start_and_verify(backend, probe, config, None).await?;
     Ok("started")
 }
 

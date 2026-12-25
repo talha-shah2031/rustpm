@@ -200,21 +200,26 @@ pub async fn wait_until_online_checked(
 }
 
 /// Require a service to stay online with the same PID and no new restarts.
+///
+/// `baseline_restarts` must be the raw NRestarts value right after the systemd
+/// start/restart job (0 after a fresh start), not a value sampled after the
+/// unit came online.
 pub async fn wait_stable(
     backend: &dyn SystemdBackend,
     name: &str,
     baseline: &UnitStatus,
+    baseline_restarts: u32,
     window: Duration,
 ) -> Result<UnitStatus> {
     let deadline = Instant::now() + window;
     loop {
         let status = backend.status(name).await?;
-        if status.n_restarts > baseline.n_restarts {
+        if status.n_restarts > baseline_restarts {
             bail!(
                 "unit {} restarted during the {}s stability window (NRestarts increased from {} to {})",
                 status.unit,
                 window.as_secs(),
-                baseline.n_restarts,
+                baseline_restarts,
                 status.n_restarts
             );
         }
@@ -240,6 +245,15 @@ pub async fn wait_stable(
                     .main_pid
                     .map(|pid| pid.to_string())
                     .unwrap_or_else(|| "-".to_string())
+            );
+        }
+        if status.active_enter_monotonic_us != baseline.active_enter_monotonic_us
+            && baseline.active_enter_monotonic_us.is_some()
+        {
+            bail!(
+                "unit {} restarted during the {}s stability window",
+                status.unit,
+                window.as_secs()
             );
         }
         if Instant::now() >= deadline {

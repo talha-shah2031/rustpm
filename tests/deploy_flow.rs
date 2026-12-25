@@ -18,6 +18,8 @@ struct MockBackend {
 struct MockState {
     pid: u32,
     restarts: u32,
+    raw_restarts: u32,
+    crash_on_next_start: bool,
     active: bool,
 }
 
@@ -27,6 +29,8 @@ impl MockBackend {
             state: Arc::new(Mutex::new(MockState {
                 pid,
                 restarts: 0,
+                raw_restarts: 0,
+                crash_on_next_start: false,
                 active: true,
             })),
         }
@@ -34,6 +38,19 @@ impl MockBackend {
 
     fn restarts(&self) -> u32 {
         self.state.lock().unwrap().restarts
+    }
+
+    fn crash_once_on_next_start(&self) {
+        self.state.lock().unwrap().crash_on_next_start = true;
+    }
+
+    fn trigger_auto_restart(state: &mut MockState) {
+        if state.crash_on_next_start {
+            state.crash_on_next_start = false;
+            state.raw_restarts = 1;
+        } else {
+            state.raw_restarts = 0;
+        }
     }
 }
 
@@ -48,7 +65,7 @@ impl SystemdBackend for MockBackend {
                 active_state: if state.active { "active" } else { "inactive" }.to_string(),
                 sub_state: if state.active { "running" } else { "dead" }.to_string(),
                 main_pid: state.active.then_some(state.pid),
-                n_restarts: 0,
+                n_restarts: state.raw_restarts,
                 ..UnitStatus::default()
             })
         })
@@ -56,7 +73,9 @@ impl SystemdBackend for MockBackend {
 
     fn start<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
         Box::pin(async move {
-            self.state.lock().unwrap().active = true;
+            let mut state = self.state.lock().unwrap();
+            Self::trigger_auto_restart(&mut state);
+            state.active = true;
             Ok(())
         })
     }
@@ -73,6 +92,7 @@ impl SystemdBackend for MockBackend {
             let mut state = self.state.lock().unwrap();
             state.restarts += 1;
             state.pid += 1;
+            Self::trigger_auto_restart(&mut state);
             state.active = true;
             Ok(())
         })
@@ -83,7 +103,11 @@ impl SystemdBackend for MockBackend {
     }
 
     fn reset_failed<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            state.raw_restarts = 0;
+            Ok(())
+        })
     }
 
     fn enable<'a>(&'a self, _name: &'a str) -> SystemdFuture<'a, Result<()>> {
@@ -389,5 +413,124 @@ async fn health_type_none_uses_stability_without_probing_even_with_a_port() {
     .await
     .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 0);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn a_single_immediate_auto_restart_fails_deploy_and_rolls_back() {
+    let root = temp_root("crash-once");
+    let mut config = config(&root);
+    config.port = None;
+    write_executable(&config.bin, b"old");
+    let source = root.join("new-build");
+    write_executable(&source, b"new");
+    let backend = MockBackend::new(600);
+    backend.crash_once_on_next_start();
+
+    let error = deploy::deploy(
+        &backend,
+        &Probe::healthy(),
+        &config,
+        &DeployOptions {
+            source_bin: source,
+            verify: false,
+            health_timeout: Some(1),
+            stability_window: Some(Duration::from_millis(20)),
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert!(error.to_string().contains("rolled back to"), "{error:#}");
+    assert_eq!(fs::read(&config.bin).unwrap(), b"old");
+    assert_eq!(backend.restarts(), 2);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn start_and_restart_verify_fail_on_an_immediate_auto_restart() {
+    let root = temp_root("crash-once-start");
+    let mut config = config(&root);
+    config.port = None;
+    let backend = MockBackend::new(700);
+    backend.crash_once_on_next_start();
+
+    let error = deploy::start_and_verify(
+        &backend,
+        &Probe::healthy(),
+        &config,
+        Some(Duration::from_millis(20)),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("restarted unexpectedly"),
+        "{error:#}"
+    );
+
+    let backend = MockBackend::new(800);
+    backend.crash_once_on_next_start();
+    let error = deploy::restart_and_verify(
+        &backend,
+        &Probe::healthy(),
+        &config,
+        Some(Duration::from_millis(20)),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("restarted unexpectedly"),
+        "{error:#}"
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+struct FlakyProbe {
+    calls: Arc<AtomicUsize>,
+    failures: usize,
+}
+
+impl HealthProbe for FlakyProbe {
+    fn check<'a>(&'a self, _config: &'a HealthConfig, _port: u16) -> BoxFuture<'a, HealthResult> {
+        Box::pin(async move {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call < self.failures {
+                HealthResult {
+                    ok: false,
+                    status: Some(503),
+                    latency_ms: 1,
+                    error: None,
+                    note: None,
+                }
+            } else {
+                HealthResult {
+                    ok: true,
+                    status: Some(200),
+                    latency_ms: 1,
+                    error: None,
+                    note: None,
+                }
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn verify_started_retries_probe_until_health_timeout_then_stabilizes() {
+    let root = temp_root("verify-probe-retry");
+    let config = config(&root);
+    let backend = MockBackend::new(900);
+    let probe = FlakyProbe {
+        calls: Arc::new(AtomicUsize::new(0)),
+        failures: 2,
+    };
+    let (health, pid) =
+        deploy::restart_and_verify(&backend, &probe, &config, Some(Duration::from_millis(20)))
+            .await
+            .unwrap();
+    assert!(health.ok);
+    assert_eq!(health.status, Some(200));
+    assert_eq!(pid, Some(901));
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
     fs::remove_dir_all(&root).unwrap();
 }

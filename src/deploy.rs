@@ -108,15 +108,35 @@ pub async fn restart_and_check(
     health_timeout: Option<u64>,
     stability_window: Option<Duration>,
 ) -> Result<(HealthResult, Option<u32>)> {
+    restart_and_check_with(
+        backend,
+        probe,
+        config,
+        health_timeout,
+        stability_window,
+        true,
+        STABILITY_WITHOUT_PROBE,
+    )
+    .await
+}
+
+async fn restart_and_check_with(
+    backend: &dyn SystemdBackend,
+    probe: &dyn HealthProbe,
+    config: &ServiceConfig,
+    health_timeout: Option<u64>,
+    stability_window: Option<Duration>,
+    check_health: bool,
+    no_probe_window: Duration,
+) -> Result<(HealthResult, Option<u32>)> {
     backend.reset_failed(&config.name).await?;
     backend.restart(&config.name).await?;
-    let online =
-        wait_until_online_checked(backend, &config.name, Duration::from_secs(45), 0).await?;
+    let online = wait_for_online_after_job(backend, &config.name).await?;
     let health_window = stability_window.unwrap_or(STABILITY_WITH_PROBE);
-    let no_probe_window = stability_window.unwrap_or(STABILITY_WITHOUT_PROBE);
+    let no_probe_window = stability_window.unwrap_or(no_probe_window);
 
-    if !config.health_check_enabled() {
-        let stable = wait_stable(backend, &config.name, &online, no_probe_window).await?;
+    if !check_health || !config.health_check_enabled() {
+        let stable = wait_stable(backend, &config.name, &online, 0, no_probe_window).await?;
         return Ok((
             HealthResult {
                 ok: true,
@@ -132,7 +152,86 @@ pub async fn restart_and_check(
     let port = config.port.context("health check enabled without a port")?;
 
     let timeout = Duration::from_secs(health_timeout.unwrap_or(config.health.timeout_secs));
-    let health = wait_healthy(probe, &config.health, port, timeout, || async {
+    let health = wait_for_health(backend, probe, config, port, timeout).await?;
+    let stable = wait_stable(backend, &config.name, &online, 0, health_window).await?;
+    Ok((health, stable.main_pid))
+}
+
+/// Start a service and verify that it stays up (3s window, plus a health probe
+/// when one is configured).
+pub async fn start_and_verify(
+    backend: &dyn SystemdBackend,
+    probe: &dyn HealthProbe,
+    config: &ServiceConfig,
+    stability_window: Option<Duration>,
+) -> Result<(HealthResult, Option<u32>)> {
+    start_or_restart_and_verify(backend, probe, config, false, stability_window).await
+}
+
+/// Restart a service and verify that it stays up (3s window, plus a health probe
+/// when one is configured).
+pub async fn restart_and_verify(
+    backend: &dyn SystemdBackend,
+    probe: &dyn HealthProbe,
+    config: &ServiceConfig,
+    stability_window: Option<Duration>,
+) -> Result<(HealthResult, Option<u32>)> {
+    start_or_restart_and_verify(backend, probe, config, true, stability_window).await
+}
+
+async fn start_or_restart_and_verify(
+    backend: &dyn SystemdBackend,
+    probe: &dyn HealthProbe,
+    config: &ServiceConfig,
+    restart: bool,
+    stability_window: Option<Duration>,
+) -> Result<(HealthResult, Option<u32>)> {
+    backend.reset_failed(&config.name).await?;
+    if restart {
+        backend.restart(&config.name).await?;
+    } else {
+        backend.start(&config.name).await?;
+    }
+    let online = wait_for_online_after_job(backend, &config.name).await?;
+    let window = stability_window.unwrap_or(STABILITY_WITH_PROBE);
+
+    if !config.health_check_enabled() {
+        let stable = wait_stable(backend, &config.name, &online, 0, window).await?;
+        return Ok((
+            HealthResult {
+                ok: true,
+                note: Some("no health probe".to_string()),
+                ..HealthResult::default()
+            },
+            stable.main_pid,
+        ));
+    }
+
+    let port = config.port.context("health check enabled without a port")?;
+    let timeout = Duration::from_secs(config.health.timeout_secs);
+    let health = wait_for_health(backend, probe, config, port, timeout).await?;
+    let stable = wait_stable(backend, &config.name, &online, 0, window).await?;
+    Ok((health, stable.main_pid))
+}
+
+/// Wait until a unit that was just started or restarted is online. The restart
+/// baseline is the value right after the systemd job (0 after a fresh start);
+/// an automatic restart that happened while waiting is a failure.
+async fn wait_for_online_after_job(
+    backend: &dyn SystemdBackend,
+    name: &str,
+) -> Result<crate::systemd::UnitStatus> {
+    wait_until_online_checked(backend, name, Duration::from_secs(45), 0).await
+}
+
+async fn wait_for_health(
+    backend: &dyn SystemdBackend,
+    probe: &dyn HealthProbe,
+    config: &ServiceConfig,
+    port: u16,
+    timeout: Duration,
+) -> Result<HealthResult> {
+    wait_healthy(probe, &config.health, port, timeout, || async {
         let status = backend.status(&config.name).await?;
         if status.n_restarts > 0 {
             bail!(
@@ -147,9 +246,7 @@ pub async fn restart_and_check(
         Ok(status.state() == ServiceState::Online)
     })
     .await
-    .map_err(|err| anyhow!("{err:#}\n{}", health_type_hint(config)))?;
-    let stable = wait_stable(backend, &config.name, &online, health_window).await?;
-    Ok((health, stable.main_pid))
+    .map_err(|err| anyhow!("{err:#}\n{}", health_type_hint(config)))
 }
 
 fn health_type_hint(config: &ServiceConfig) -> String {
@@ -229,20 +326,16 @@ pub async fn rollback_with_options(
                 ))
             })?
     } else {
-        backend.reset_failed(&config.name).await?;
-        backend.restart(&config.name).await?;
-        let online =
-            wait_until_online_checked(backend, &config.name, Duration::from_secs(45), 0).await?;
-        let window = stability_window.unwrap_or(STABILITY_WITHOUT_PROBE);
-        let status = wait_stable(backend, &config.name, &online, window).await?;
-        (
-            HealthResult {
-                ok: true,
-                note: Some(format!("no health probe; stable for {}s", window.as_secs())),
-                ..HealthResult::default()
-            },
-            status.main_pid,
+        restart_and_check_with(
+            backend,
+            probe,
+            config,
+            None,
+            stability_window,
+            false,
+            STABILITY_WITHOUT_PROBE,
         )
+        .await?
     };
     Ok(DeployReport {
         old_pid: before.main_pid,
