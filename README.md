@@ -127,7 +127,7 @@ npm-managed installations are never overwritten. Invoking `rustpm update` from a
 npm-installed binary prints the equivalent npm command instead:
 
 ```sh
-npm install -g rustpm@0.1.5
+npm install -g rustpm@0.1.6
 ```
 
 ### Build from source

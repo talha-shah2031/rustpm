@@ -4,6 +4,8 @@ All notable changes to rustpm are documented here.
 
 ## Unreleased
 
+## 0.1.6 - 2026-12-26
+
 ### Added
 
 - Optional TCP and disabled health checks for non-HTTP services, with `--health-type`
