@@ -469,15 +469,22 @@ fn write_temp_binary(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn verify_downloaded_binary(path: &Path, expected: &Version) -> Result<()> {
-    let output = Command::new(path)
-        .arg("--version")
-        .output()
-        .map_err(|err| {
-            anyhow!(
-                "downloaded binary {} could not be executed for --version validation: {err}",
-                path.display()
-            )
-        })?;
+    let mut attempt = 0;
+    let output = loop {
+        match Command::new(path).arg("--version").output() {
+            Ok(output) => break output,
+            Err(err) if err.raw_os_error() == Some(26) && attempt < 4 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10 * attempt));
+            }
+            Err(err) => {
+                return Err(anyhow!(
+                    "downloaded binary {} could not be executed for --version validation: {err}",
+                    path.display()
+                ));
+            }
+        }
+    };
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
