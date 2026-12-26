@@ -7,6 +7,7 @@
 **A PM2-style process manager for Rust services on Linux, powered by systemd.**
 
 [![CI](https://github.com/talha-shah2031/rustpm/actions/workflows/release.yml/badge.svg)](https://github.com/talha-shah2031/rustpm/actions/workflows/release.yml)
+[![Test](https://github.com/talha-shah2031/rustpm/actions/workflows/test.yml/badge.svg)](https://github.com/talha-shah2031/rustpm/actions/workflows/test.yml)
 [![Release](https://img.shields.io/github/v/release/talha-shah2031/rustpm)](https://github.com/talha-shah2031/rustpm/releases)
 [![npm](https://img.shields.io/npm/v/rustpm)](https://www.npmjs.com/package/rustpm)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/talha-shah2031/rustpm)
@@ -205,7 +206,7 @@ Use `rustpm list --wide` to show four more columns:
 | `port` | Configured health-check port, if any. |
 | `boot` | systemd unit file state, such as `enabled`, `disabled`, or `masked`. |
 | `user` | Configured service account (defaults to `root` when unset). |
-| `health` | Cached result from the optional metrics agent: `healthy`, `unhealthy`, `stale`, or `-` when unavailable. Results older than 30 seconds or from before the current run are stale. Listing never sends health-check requests. |
+| `health` | Cached result from the optional metrics agent for services with health checks enabled: `healthy`, `unhealthy`, `stale`, or `-` when unavailable. Portless services or services with `health.type = "none"` always show `-`. Results older than 30 seconds or from before the current run are stale. Listing never sends health-check requests. |
 
 Use `rustpm list --json` for scripts or `rustpm list --wide --json` for the extra fields.
 
